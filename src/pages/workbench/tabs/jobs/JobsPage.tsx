@@ -4,6 +4,7 @@ import { CheckCheck, Pause, Play, RefreshCw, ShieldCheck, Square } from 'lucide-
 import { STATUS_LABELS } from '@/entities/project/model/status-labels';
 import type { Job } from '@/shared/types';
 import { formatClock, formatTime } from '@/shared/lib/format';
+import { UsagePanel } from '@/features/localization/UsagePanel';
 
 export function JobsPage({
   jobs,
@@ -15,6 +16,7 @@ export function JobsPage({
   languageBehaviorMode,
   targetLanguage,
   currentScope,
+  projectId,
 }: {
   jobs: Job[];
   loadingJobId?: string;
@@ -25,6 +27,7 @@ export function JobsPage({
   languageBehaviorMode: 'target' | 'preserve';
   targetLanguage: string;
   currentScope?: string;
+  projectId?: string;
 }) {
   const [page, setPage] = useState(0);
   const pageSize = 50;
@@ -77,6 +80,7 @@ export function JobsPage({
         {!jobs.length && <div className="table-empty">还没有翻译任务</div>}
       </div>
       <div className="job-detail">
+        {projectId && <UsagePanel key={projectId} projectId={projectId} revision={job?.updatedAt || ''} />}
         {job ? <>
           <div className="job-title-row"><div><h2>任务进度</h2><span>{job.model} · 卡片语言设定：{language ? `${language.sourceLanguage} → ${language.targetLanguage} · ${language.languageBehaviorMode === 'preserve' ? '保留卡片原设定' : '跟随任务目标语言'}` : `旧任务未记录语言快照；当前项目：${targetLanguage} · ${languageBehaviorMode === 'preserve' ? '保留卡片原设定' : '跟随项目目标语言'}`}</span></div><strong>{percent}%</strong></div>
           <div className="progress-track"><span style={{ width: `${percent}%` }} /></div>

@@ -1,3 +1,5 @@
+import { effectiveTranslation } from '../../../shared/segment-text.js';
+import { decodeRuntimeLiteral, isEncodedLiteralSegment, requiresQuotedLiteralContext, enclosingQuote, encodeRuntimeLiteral, encodeLuaLongString, luaLiteralRanges } from './literal-codec.js';
 import { textAttributes, escapeTextAttribute, MARKUP_TOKEN_SOURCE } from './text-attributes.js';
 import { nonVisibleMarkupRanges } from './html-controls.js';
 import { risuActionIntegrityIssues } from './risu-actions.js';
@@ -320,7 +322,7 @@ export function scanCard(
   return segments;
 }
 
-export function scanRisuModule(module: Record<string, unknown>, scope: ScopePreset, protocolSchemas: readonly ProtocolSchemaRule[] = []): ScannedSegment[] {
+export function scanRisuModule(module: Record<string, unknown>, scope: ScopePreset, protocolSchemas: readonly ProtocolSchemaRule[] = [], sourceLanguage = 'auto'): ScannedSegment[] {
   const segments: ScannedSegment[] = [];
   const seen = new Set<string>();
   const controlLiterals = risuControlLiterals(module);
@@ -343,6 +345,19 @@ export function scanRisuModule(module: Record<string, unknown>, scope: ScopePres
   if (scope !== 'core' && scope !== 'lua-only' && Array.isArray(module.lorebook)) {
     module.lorebook.forEach((entry, index) => {
       if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return;
+      const lore = entry as Record<string, unknown>;
+      if (!isAlwaysActiveLorebookEntry(lore) && !isRegexLorebookEntry(lore) && lore.mode !== 'folder') {
+        for (const key of ['key', 'secondkey']) {
+          const value = lore[key]; if (typeof value !== 'string') continue;
+          for (const match of value.matchAll(/[^,]+/gu)) {
+            const keyword = match[0].trim();
+            if (!keywordMayNeedAlias(keyword, sourceLanguage) || /[{}<>]|^\/.*\/[a-z]*$/iu.test(keyword)) continue;
+            const start = match.index! + match[0].length - match[0].trimStart().length;
+            const path = ['$module', 'lorebook', index, key];
+            add({ path, pathLabel: pathLabel(path), sourceText: keyword, category: 'lorebook', risk: 'medium', kind: 'lorebook-key-alias', start, end: start + keyword.length });
+          }
+        }
+      }
       for (const key of ['comment', 'name', 'content']) {
         const value = (entry as Record<string, unknown>)[key];
         if (typeof value !== 'string') continue;
@@ -689,7 +704,7 @@ export function findRisuRegexAffectedSegmentIds(
   const affected: string[] = [];
   for (const segment of segments) {
     if (!segment.id || segment.reviewStatus !== 'approved') continue;
-    const translation = segment.finalText?.trim() || segment.translatedText?.trim();
+    const translation = effectiveTranslation(segment).trim();
     if (!translation || typeof segment.sourceText !== 'string') continue;
     if (countRegexMatchesInStrings(segment.sourceText, pattern) !== countRegexMatchesInStrings(translation, pattern)) {
       affected.push(segment.id);
@@ -1502,7 +1517,7 @@ export function applyApprovedSegments(card: Record<string, unknown>, segments: A
 
   for (const segment of segments) {
     if (segment.reviewStatus !== 'approved') continue;
-    const translation = segment.finalText?.trim() || segment.translatedText?.trim();
+    const translation = effectiveTranslation(segment).trim();
     if (!translation) continue;
     const path = JSON.parse(segment.pathJson) as Array<string | number>;
     if (isRisuTriggerEffectFieldPath(path) && isProtectedStoredPath(segment.kind, path, card)) continue;
@@ -1527,7 +1542,7 @@ export function applyApprovedSegments(card: Record<string, unknown>, segments: A
     const resolved = resolveSegmentRanges(source, group, isLuaModuleCodePath(path) ? luaLiteralRanges(source) : undefined);
     resolved.sort((a, b) => b.start - a.start);
     for (const { segment, start, end } of resolved) {
-      const translation = segment.finalText?.trim() || segment.translatedText?.trim() || '';
+      const translation = effectiveTranslation(segment).trim() || '';
       const attribute = segment.kind === 'attribute' ? textAttributes(source).find(attr => attr.start <= start && attr.end >= end) : undefined;
       const replacement = attribute ? escapeTextAttribute(translation, attribute.quote) : segment.kind === 'lua-long-string'
         ? encodeLuaLongString(
@@ -2844,122 +2859,6 @@ function findCallEnd(source: string, open: number): number {
   return -1;
 }
 
-function decodeRuntimeLiteral(value: string): string {
-  let output = '';
-  for (let index = 0; index < value.length; index += 1) {
-    if (value[index] !== '\\' || index + 1 >= value.length) {
-      output += value[index];
-      continue;
-    }
-    const escaped = value[++index];
-    const simple: Record<string, string> = {
-      n: '\n', r: '\r', t: '\t', b: '\b', f: '\f', v: '\v', '0': '\0',
-      '\\': '\\', '"': '"', "'": "'",
-    };
-    if (Object.hasOwn(simple, escaped)) {
-      output += simple[escaped];
-      continue;
-    }
-    if ((escaped === 'u' || escaped === 'x')) {
-      const length = escaped === 'u' ? 4 : 2;
-      const digits = value.slice(index + 1, index + 1 + length);
-      if (new RegExp(`^[0-9a-fA-F]{${length}}$`).test(digits)) {
-        output += String.fromCharCode(Number.parseInt(digits, 16));
-        index += length;
-        continue;
-      }
-    }
-    if (escaped !== '\n' && escaped !== '\r') output += escaped;
-  }
-  return output;
-}
-
-function isEncodedLiteralSegment(kind: SegmentKind | undefined): boolean {
-  return kind === 'runtime-message'
-    || kind === 'lua-string'
-    || kind === 'lua-formatted'
-    || kind === 'lua-language'
-    || kind === 'lua-button'
-    || kind === 'lua-attribute'
-    || kind === 'lua-text-node';
-}
-
-function requiresQuotedLiteralContext(kind: SegmentKind | undefined): boolean {
-  return kind === 'runtime-message'
-    || kind === 'lua-string'
-    || kind === 'lua-formatted'
-    || kind === 'lua-language';
-}
-
-function enclosingQuote(source: string, start: number): string {
-  const lineStart = source.lastIndexOf('\n', Math.max(0, start - 1)) + 1;
-  let quote = '';
-  let escaped = false;
-  for (let index = lineStart; index < start; index += 1) {
-    const char = source[index];
-    if (quote) {
-      if (escaped) escaped = false;
-      else if (char === '\\') escaped = true;
-      else if (char === quote) quote = '';
-    } else if (char === '"' || char === "'") {
-      quote = char;
-    }
-  }
-  return quote;
-}
-
-function encodeRuntimeLiteral(value: string, quote: string): string {
-  if (quote !== '"' && quote !== "'") return value;
-  let output = value
-    .replaceAll('\\', '\\\\')
-    .replaceAll('\r', '\\r')
-    .replaceAll('\n', '\\n')
-    .replaceAll('\t', '\\t')
-    .replaceAll('\u2028', '\\u2028')
-    .replaceAll('\u2029', '\\u2029');
-  if (quote === '"' || quote === "'") output = output.replaceAll(quote, `\\${quote}`);
-  return output;
-}
-
-function encodeLuaLongString(value: string, preferredEquals = ''): string {
-  let equals = preferredEquals;
-  // A value ending with the delimiter prefix would close the long string one
-  // character early after concatenation, e.g. JSON `}]` + `]]` => `}]]]`.
-  while (value.includes(`]${equals}]`) || value.endsWith(`]${equals}`)) equals += '=';
-  return `[${equals}[${value}]${equals}]`;
-}
-
-// Scan even syntactically broken Lua: stale translated ranges must never land
-// inside identifiers. Embedded HTML may live in long strings, not just quotes.
-function luaLiteralRanges(source: string): Array<{ start: number; end: number }> {
-  const ranges: Array<{ start: number; end: number }> = [];
-  let index = 0;
-  while (index < source.length) {
-    const comment = source.startsWith('--', index);
-    const open = index + (comment ? 2 : 0);
-    const long = source.slice(open, open + 100).match(/^\[(=*)\[/u);
-    if (long) {
-      const close = `]${long[1]}]`;
-      const closeAt = source.indexOf(close, open + long[0].length);
-      const end = closeAt < 0 ? source.length : closeAt + close.length;
-      if (!comment) ranges.push({ start: open, end });
-      index = end;
-    } else if (comment) {
-      const end = source.indexOf('\n', index);
-      index = end < 0 ? source.length : end + 1;
-    } else if (source[index] === '"' || source[index] === "'") {
-      const quote = source[index++];
-      const start = index;
-      while (index < source.length && source[index] !== quote) {
-        index += source[index] === '\\' ? 2 : 1;
-      }
-      ranges.push({ start, end: Math.min(index, source.length) });
-      index++;
-    } else index++;
-  }
-  return ranges;
-}
-
 function resolveSegmentRanges(
   source: string,
   segments: ApplicableSegment[],
@@ -3118,6 +3017,14 @@ function appendLorebookKeywordAlias(
 ): void {
   const source = getAt(draft, sourcePath);
   if (typeof source !== 'string') return;
+  if (['key', 'secondkey'].includes(String(sourcePath.at(-1))) && isLorebookPath(sourcePath)) {
+    const owner = getAt(draft, sourcePath.slice(0, -1));
+    if (!owner || typeof owner !== 'object' || Array.isArray(owner) || isAlwaysActiveLorebookEntry(owner as Record<string, unknown>) || isRegexLorebookEntry(owner as Record<string, unknown>)) return;
+    const normalized = alias.trim();
+    if (!normalized || /[,\r\n{}<>]/u.test(normalized) || source.split(',').some(key => key.trim().toLocaleLowerCase() === normalized.toLocaleLowerCase())) return;
+    setAt(draft, sourcePath, source + ', ' + normalized);
+    return;
+  }
   const keywords = getAt(draft, sourcePath.slice(0, -1));
   if (!Array.isArray(keywords)) return;
   const normalized = alias.trim();

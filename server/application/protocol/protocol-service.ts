@@ -36,11 +36,7 @@ export interface ProtocolAnalysisResult {
   fields: ProtocolFieldRule[];
 }
 
-export async function discoverAndStoreProtocols(
-  projectId: string,
-  card: Record<string, unknown>,
-  module: Record<string, unknown> | null,
-): Promise<{ schemaCount: number; occurrenceCount: number; pendingCount: number }> {
+export function detectProjectProtocols(card: Record<string, unknown>, module: Record<string, unknown> | null) {
   const references = module ? risuControlReferences(module).map((reference) => ({
     literal: reference.literal,
     kind: reference.kind,
@@ -50,10 +46,18 @@ export async function discoverAndStoreProtocols(
   const localClusters = discoverProtocols(card, module, references);
   const luaClusters = discoverRisuLuaProtocols(references);
   const regexClusters = module ? discoverRisuRegexProtocols(module, references) : [];
-  const clusters = mergeRegexProtocolEvidence(
+  return mergeRegexProtocolEvidence(
     mergeLuaProtocolEvidence(localClusters, luaClusters),
     regexClusters,
   );
+}
+
+export async function discoverAndStoreProtocols(
+  projectId: string,
+  card: Record<string, unknown>,
+  module: Record<string, unknown> | null,
+  clusters = detectProjectProtocols(card, module),
+): Promise<{ schemaCount: number; occurrenceCount: number; pendingCount: number }> {
   const existingRows = await db.prepare(`
     SELECT id, signature, status, source, field_rules_json AS fieldRulesJson
     FROM protocol_schemas WHERE project_id = ?
@@ -81,7 +85,7 @@ export async function discoverAndStoreProtocols(
     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
-  await db.transaction(async () => {
+  await db.unitOfWork(async () => {
     await db.prepare('DELETE FROM protocol_occurrences WHERE project_id = ?').run(projectId);
     await db.prepare(`
       UPDATE protocol_schemas SET occurrence_count = 0, reference_count = 0, updated_at = ?

@@ -1,3 +1,4 @@
+import { approveDraft, checkRevisions } from './segment-state.js';
 import type { AsyncDatabase } from '../../async-db.js';
 import {
   controlReferencesInText,
@@ -136,6 +137,7 @@ export function createReviewService({
     safeOnly: boolean,
     confirmLanguageIssues = false,
     confirmProtectionIssues = false,
+    expectedRevisions?:unknown,
   ): Promise<BulkApprovalResult> {
     const safeClause = safeOnly ? "AND risk_level = 'low'" : '';
     const project = await database.prepare(`
@@ -143,7 +145,7 @@ export function createReviewService({
       FROM projects WHERE id = ?
     `).get(projectId) as { sourceLanguage?: string; targetLanguage?: string; mode?: string } | undefined;
     const rows = await database.prepare(`
-      SELECT id, path_label AS pathLabel, path_json AS pathJson, kind, protocol_delimiter AS protocolDelimiter, source_text AS sourceText,
+      SELECT id, edit_revision, path_label AS pathLabel, path_json AS pathJson, kind, protocol_delimiter AS protocolDelimiter, source_text AS sourceText,
         qa_flags AS qaFlags,
         COALESCE(NULLIF(TRIM(final_text), ''), TRIM(translated_text)) AS effectiveText
       FROM segments
@@ -151,6 +153,7 @@ export function createReviewService({
         AND path_label <> '$module.namespace'
         AND (TRIM(COALESCE(final_text, '')) != '' OR TRIM(COALESCE(translated_text, '')) != '')
     `).all(projectId) as Array<Record<string, unknown>>;
+    checkRevisions(rows as {id:string;edit_revision:number}[],expectedRevisions);
     const references = await controlReferencesForProject(projectId);
     const settings = publicSettings();
     const approvedIds: string[] = [];
@@ -235,12 +238,15 @@ export function createReviewService({
       await cancelActiveJobItemsForManualReview(segmentId, approvedPathLabels.get(segmentId) || segmentId);
     }
 
-    const update = database.prepare("UPDATE segments SET review_status = 'approved', updated_at = ? WHERE id = ?");
+    const update = database.prepare(approveDraft);
     const updateQa = database.prepare('UPDATE segments SET qa_flags = ?, updated_at = ? WHERE id = ?');
     const timestamp = clock();
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       for (const [segmentId, qaFlags] of qaById) await updateQa.run(JSON.stringify(qaFlags), timestamp, segmentId);
-      for (const segmentId of approvedIds) await update.run(timestamp, segmentId);
+      for (const segmentId of approvedIds) {
+        await update.run(timestamp, segmentId);
+        await resolveFailedJobItems(segmentId, approvedPathLabels.get(segmentId) || segmentId);
+      }
     });
     return { approved: approvedIds.length, skipped };
   }
@@ -327,7 +333,7 @@ export function createReviewService({
 
   return {
     appendSegmentQaFlag,
-    approveValidatedSegments,
+    approveValidatedSegments: (...args: Parameters<typeof approveValidatedSegments>) => database.unitOfWork(() => approveValidatedSegments(...args)),
     projectLanguageBehaviorIssue,
     approvedSegmentProtectionIssue,
     resolveMirroredModuleLorebookFailures,

@@ -67,14 +67,18 @@ test('streaming model responses accumulate SSE deltas across UTF-8 chunks', asyn
   assert.equal(await readStreamingMessageContent(stream), '<<<ID:1>>>译文<<<END>>>');
 });
 
-test('streaming model responses surface provider errors from SSE events', async () => {
+test('streaming model responses surface errors without exposing provider response text', async () => {
   const stream = new ReadableStream<Uint8Array>({
     start(controller) {
-      controller.enqueue(new TextEncoder().encode('data: {"error":{"message":"upstream unavailable"}}\n\n'));
+      controller.enqueue(new TextEncoder().encode('data: {"error":{"message":"upstream unavailable fake-secret"}}\n\n'));
       controller.close();
     },
   });
-  await assert.rejects(readStreamingMessageContent(stream), /模型接口流式错误.*upstream unavailable/u);
+  await assert.rejects(readStreamingMessageContent(stream), error => {
+    assert.match(String(error), /模型接口流式错误/u);
+    assert.doesNotMatch(String(error), /upstream unavailable|fake-secret/u);
+    return true;
+  });
 });
 
 test('translation throughput settings have no product-specific upper bound', () => {

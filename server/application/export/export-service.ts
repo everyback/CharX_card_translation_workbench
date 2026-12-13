@@ -1,3 +1,4 @@
+import { writeProjectCharx, runCharx } from './charx-operations.js';
 import { buildReviewedDraft } from './reviewed-draft.js';
 import { createHash } from 'node:crypto';
 import { ModuleReviewConflict, restoreModuleReviewBase } from '../../domain/lua/module-review-base.js';
@@ -12,7 +13,7 @@ import {
   type RisuRegexValidationOverrides,
   validateRisuControlReferences,
 } from '../../domain/card/card.js';
-import { synchronizeRisuModuleLorebook, writeCardCharx } from '../../domain/card/charx.js';
+import { synchronizeRisuModuleLorebook } from '../../domain/card/charx.js';
 import { writeCardPng } from '../../domain/card/png.js';
 import { writeRisuModule } from '../../domain/card/risum.js';
 import { buildStPresetArtifacts, encodeStPresetBundle } from '../../domain/card/st-preset-artifacts.js';
@@ -21,7 +22,7 @@ import {
   validateRisuLuaChanges,
 } from '../../domain/lua/risu-lua.js';
 import { validateRisuTemplateChanges } from '../../domain/lua/risu-qa.js';
-import { applyApprovedResourceJson, replaceResourceBytes } from '../../domain/resources/resources.js';
+import { replaceResourceBytes } from '../../domain/resources/resources.js';
 import { PROJECT_TITLE_COLUMNS } from '../../repositories/project-queries.js';
 import { safeArray } from '../review/review-metadata.js';
 import { formatMissingProtectionDetails, type ApprovedProtectionIssue } from '../review/review-service.js';
@@ -225,10 +226,10 @@ export function createExportService({ database, clock, targetLanguage, review }:
       : null;
     if (sourceChanges && draftSourceBlob) {
       if (approvedResourceSegments.length > 0) {
-        draftSourceBlob = applyApprovedResourceJson(draftSourceBlob, approvedResourceSegments);
+        draftSourceBlob = await runCharx('applyResources',draftSourceBlob, approvedResourceSegments);
       }
       for (const replacement of confirmedReplacements) {
-        draftSourceBlob = replaceResourceBytes(project.sourceFormat, draftSourceBlob, replacement.resourcePath, replacement.imageBlob);
+        draftSourceBlob = project.sourceFormat === 'charx' ? await runCharx('replace',draftSourceBlob,replacement.resourcePath,replacement.imageBlob) : replaceResourceBytes(project.sourceFormat, draftSourceBlob, replacement.resourcePath, replacement.imageBlob);
       }
     }
     if (moduleSegments.length && !originalModule) {
@@ -415,7 +416,7 @@ export function createExportService({ database, clock, targetLanguage, review }:
       return {
         contentType: 'application/zip',
         filename: `${exportName}.${exportLanguage}.charx`,
-        body: writeCardCharx(resourceSource, draft, exportModule),
+        body: await writeProjectCharx(resourceSource, draft, exportModule),
       };
     }
     if (project.sourceFormat === 'risum' && sourceBlob && exportModule) {
@@ -635,7 +636,7 @@ export function createExportService({ database, clock, targetLanguage, review }:
   async function applyImageReplacements(sourceFormat: string, projectId: string, source: Uint8Array): Promise<Uint8Array> {
     let replacementSource = source;
     for (const replacement of await confirmedImageReplacements(projectId)) {
-      replacementSource = replaceResourceBytes(sourceFormat, replacementSource, replacement.resourcePath, replacement.imageBlob);
+      replacementSource = sourceFormat === 'charx' ? await runCharx('replace',replacementSource,replacement.resourcePath,replacement.imageBlob) : replaceResourceBytes(sourceFormat, replacementSource, replacement.resourcePath, replacement.imageBlob);
     }
     return replacementSource;
   }

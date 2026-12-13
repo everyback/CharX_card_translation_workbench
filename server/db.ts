@@ -1,3 +1,4 @@
+import {migrateManualHistory} from './repositories/manual-history.js';
 import { randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { AsyncDatabase } from './async-db.js';
@@ -5,6 +6,8 @@ import { workbenchConfig } from '../config/workbench.js';
 import { migrateLegacyStorage } from './repositories/storage-migration.js';
 import { addColumnIfMissing as migrateColumn } from './repositories/schema-migration.js';
 import { migrateProjectVersions } from './repositories/project-version-schema.js';
+import { migrateWorkflowTools } from './repositories/workflow-tools-schema.js';
+import { migrateLocalization } from './repositories/localization-schema.js';
 
 mkdirSync(workbenchConfig.paths.dataRoot, { recursive: true });
 
@@ -219,10 +222,15 @@ await addColumnIfMissing('resource_image_candidates', 'storage_sha256', 'TEXT');
 await addColumnIfMissing('segments', 'protocol_delimiter', 'TEXT');
 await addColumnIfMissing('segments', 'in_scope', 'INTEGER NOT NULL DEFAULT 1');
 await addColumnIfMissing('job_items', 'cancel_reason', 'TEXT');
+await addColumnIfMissing('segments', 'edit_revision', 'INTEGER NOT NULL DEFAULT 0');
+await addColumnIfMissing('job_items', 'segment_revision', 'INTEGER NOT NULL DEFAULT 0');
 await addColumnIfMissing('jobs', 'language_config', 'TEXT');
 await addColumnIfMissing('projects', 'module_review_state', 'TEXT');
 await addColumnIfMissing('projects', 'preset_review_state', 'TEXT');
 await migrateProjectVersions(db);
+await migrateLocalization(db);
+await migrateWorkflowTools(db);
+await migrateManualHistory(db);
 await db.exec(`UPDATE job_items SET cancel_reason = CASE
   WHEN last_error = '片段已转移到新的翻译任务' THEN 'transferred'
   WHEN last_error LIKE '人工审核已接管段落：%' THEN 'manual-review'
@@ -280,12 +288,31 @@ export function setting(key: string): string | undefined {
   return settingsCache.get(key);
 }
 
+// Publish a complete group to synchronous readers only after the SQLite commit succeeds.
+export async function saveSettingsGroup(keys: string[], update: (previous: Record<string,string>) => Record<string,string>) {
+  const values = await db.transaction(async () => {
+    const previous: Record<string,string> = {};
+    for (const key of keys) {
+      const row = await db.prepare<{value:string}>('SELECT value FROM settings WHERE key=?').get(key);
+      previous[key] = row?.value ?? '';
+    }
+    const next = update(previous);
+    for (const [key,value] of Object.entries(next)) await writeSetting(key,value);
+    return next;
+  });
+  for (const [key,value] of Object.entries(values)) settingsCache.set(key,value);
+}
+
 export async function saveSetting(key: string, value: string): Promise<void> {
+  await writeSetting(key,value);
+  settingsCache.set(key, value);
+}
+
+async function writeSetting(key: string, value: string): Promise<void> {
   await db.prepare(`
     INSERT INTO settings(key, value, updated_at) VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(key, value, now());
-  settingsCache.set(key, value);
 }
 
 async function addColumnIfMissing(table: string, column: string, definition: string): Promise<void> {

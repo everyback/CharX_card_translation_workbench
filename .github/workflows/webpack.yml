@@ -27,3 +27,21 @@ jobs:
 
     - name: Build application
       run: npm run build
+
+    - name: Audit production dependencies
+      run: npm audit --omit=dev --audit-level=high
+
+    - name: Install browser
+      run: npx playwright install --with-deps chromium
+
+    - name: Verify browser workflow and downloaded artifacts
+      run: npm run test:e2e
+
+    - name: Upload browser failure evidence
+      if: failure()
+      uses: actions/upload-artifact@v6
+      with:
+        name: browser-failure-evidence
+        path: |
+          playwright-report/
+          test-results/

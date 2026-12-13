@@ -1,3 +1,4 @@
+import { effectiveTranslation } from '../../../shared/segment-text';
 import { reconcileTextDraft } from '@/features/review/lib/text-draft';
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { UiAlert } from '@/shared/ui';
@@ -60,6 +61,7 @@ export function WorkbenchPage() {
   const [reviewQuery, setReviewQuery] = useState('');
   const [reviewSelectedIds, setReviewSelectedIds] = useState<Set<string>>(new Set());
   const [reviewFiltersCollapsed, setReviewFiltersCollapsed] = useState(true);
+  const draftRevisions = useRef<Record<string,number>>({});
   const reviewBases = useRef<Record<string, string>>({});
   const [reviewDrafts, setReviewDrafts] = useState<Record<string, string>>({});
   const feedback = useWorkbenchFeedback();
@@ -184,17 +186,20 @@ export function WorkbenchPage() {
   useEffect(() => {
     if (!selectedSegment) return;
     const id = selectedSegment.id;
-    const incoming = selectedSegment.finalText ?? selectedSegment.translatedText ?? '';
+    const incoming = effectiveTranslation(selectedSegment);
     const previous = reviewBases.current[id];
+    if (reviewDrafts[id] === undefined || reviewDrafts[id] === previous || reviewDrafts[id] === incoming) {
+      draftRevisions.current[id] = selectedSegment.editRevision;
+    }
     reviewBases.current[id] = incoming;
     setReviewDrafts((current) => ({ ...current, [id]: reconcileTextDraft(current[id], previous, incoming) }));
-  }, [selectedSegment?.id, selectedSegment?.finalText, selectedSegment?.translatedText]);
+  }, [selectedSegment?.id, selectedSegment?.finalText, selectedSegment?.translatedText, selectedSegment?.editRevision]);
 
   const clearReviewDrafts = useCallback((segmentIds: string[]) => {
     if (!segmentIds.length) return;
     setReviewDrafts((current) => {
       const next = { ...current };
-      for (const segmentId of segmentIds) { delete next[segmentId]; delete reviewBases.current[segmentId]; }
+      for (const segmentId of segmentIds) { delete next[segmentId]; delete reviewBases.current[segmentId]; delete draftRevisions.current[segmentId]; }
       return next;
     });
   }, []);
@@ -211,7 +216,12 @@ export function WorkbenchPage() {
     if (changes.finalText !== undefined) {
       setReviewDrafts((current) => ({ ...current, [selectedSegment.id]: changes.finalText ?? '' }));
     }
-    await updateSegment(selectedSegment.id, changes);
+    const saved = await updateSegment(selectedSegment.id, changes, draftRevisions.current[selectedSegment.id]);
+    if (saved) {
+      draftRevisions.current[saved.id] = saved.editRevision;
+      setReviewDrafts(current => current[saved.id] === changes.finalText
+        ? { ...current, [saved.id]: effectiveTranslation(saved) } : current);
+    }
   }, [selectedSegment, updateSegment]);
 
   const retranslateReviewSegments = useCallback((segmentIds: string[]) => {
@@ -241,6 +251,8 @@ export function WorkbenchPage() {
     setReviewFocus(null);
     setReviewSelectedIds(new Set());
     setReviewDrafts({});
+    draftRevisions.current = {};
+    reviewBases.current = {};
     selectWorkspaceProject(projectId);
   }, [clearJobDetail, selectedProjectId, selectWorkspaceProject]);
 
@@ -252,7 +264,8 @@ export function WorkbenchPage() {
   useEffect(() => {
     if (!initialRouteRef.current.projectId || selectedProjectId) return;
     selectWorkspaceProject(initialRouteRef.current.projectId);
-  }, [selectedProjectId, selectWorkspaceProject]);
+    setSelectedSegmentId(initialRouteRef.current.segmentId);
+  }, [selectedProjectId, selectWorkspaceProject, setSelectedSegmentId]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -498,6 +511,7 @@ export function WorkbenchPage() {
                 onSelect: selectContentSegment,
               },
               jobs: {
+                projectId: project.id,
                 jobs: project.jobs,
                 selected: jobDetail,
                 onSelect: selectJob,
@@ -509,6 +523,7 @@ export function WorkbenchPage() {
                 currentScope: project.scope,
               },
               review: {
+                projectId: project.id,
                 segments: project.segments,
                 selected: selectedSegment,
                 onSelect: setSelectedSegmentId,
@@ -534,7 +549,7 @@ export function WorkbenchPage() {
                 onSelectedIdsChange: setReviewSelectedIds,
                 reviewFiltersCollapsed,
                 onReviewFiltersCollapsedChange: setReviewFiltersCollapsed,
-                draft: selectedSegment ? reviewDrafts[selectedSegment.id] ?? selectedSegment.finalText ?? selectedSegment.translatedText ?? '' : '',
+                draft: selectedSegment ? reviewDrafts[selectedSegment.id] ?? effectiveTranslation(selectedSegment) : '',
                 onDraftChange: (value) => {
                   if (selectedSegment) setReviewDrafts((current) => ({ ...current, [selectedSegment.id]: value }));
                 },
@@ -545,6 +560,9 @@ export function WorkbenchPage() {
                 updating: busy === 'segment-update',
               },
               glossary: {
+                projectId: project.id,
+                onRefresh: () => refreshProject(project.id),
+                onReview: openReviewField,
                 terms: glossary,
                 busy: busy.startsWith('glossary'),
                 onAdd: addGlossaryTerm,
@@ -625,6 +643,7 @@ export function WorkbenchPage() {
       {settingsOpen && settings && (
         <SettingsDialog
           settings={settings}
+          onActivate={applyLoadedSettings}
           onClose={closeSettings}
           onSave={saveSettings}
         />

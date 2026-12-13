@@ -1,3 +1,4 @@
+import { effectiveTranslation } from '../../../shared/segment-text.js';
 import { parse } from 'luaparse';
 import { locateLuaSourceLine, luaSourceReference } from './syntax-context.js';
 import {
@@ -1034,6 +1035,6 @@ function parsePath(pathJson: string): Array<string | number> {
 
 function wouldChangeSource(segment: ApplicableSegment): boolean {
   if (segment.reviewStatus !== 'approved') return false;
-  const output = segment.finalText?.trim() || segment.translatedText?.trim();
+  const output = effectiveTranslation(segment).trim();
   return Boolean(output && output !== segment.sourceText);
 }

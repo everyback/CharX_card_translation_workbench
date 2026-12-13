@@ -24,7 +24,7 @@ async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory
       review_status TEXT NOT NULL,
       qa_flags TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      sort_order INTEGER NOT NULL
+      edit_revision INTEGER NOT NULL DEFAULT 0, sort_order INTEGER NOT NULL
     );
     CREATE TABLE jobs (
       id TEXT PRIMARY KEY,
@@ -51,7 +51,7 @@ async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory
       attempt_count INTEGER NOT NULL,
       last_error TEXT,
       updated_at TEXT NOT NULL,
-      cancel_reason TEXT,
+      cancel_reason TEXT, segment_revision INTEGER NOT NULL DEFAULT 0,
       UNIQUE(job_id, segment_id)
     );
     CREATE TABLE job_logs (
@@ -135,7 +135,7 @@ test('translation job service transfers active segments while allowing same-proj
       VALUES (?, ?, 'untranslated', '[]', 'before', ?)
     `).run('segment-2', 'project-1', 1);
 
-    const ids = ['job-1', 'item-1', 'job-2', 'item-2a', 'item-2b', 'job-3', 'item-3'];
+    const ids = ['job-1', 'item-1', 'job-2', 'item-2a', 'job-3', 'item-3'];
     const service = createTranslationJobService({
       database,
       createId: () => ids.shift() || 'unexpected-id',
@@ -150,22 +150,21 @@ test('translation job service transfers active segments while allowing same-proj
     assert.deepEqual(second, {
       jobId: 'job-2',
       created: true,
-      transferredJobIds: ['job-1'],
+      transferredJobIds: [],
       requestedSegmentCount: 2,
-      scheduledSegmentCount: 2,
+      scheduledSegmentCount: 1,
       deduplicatedSegmentCount: 1,
     });
     assert.deepEqual(duplicate, {
       jobId: 'job-3',
       created: true,
-      transferredJobIds: ['job-2'],
+      transferredJobIds: ['job-1'],
       requestedSegmentCount: 1,
       scheduledSegmentCount: 1,
       deduplicatedSegmentCount: 1,
     });
     assert.deepEqual(await database.prepare('SELECT job_id AS jobId, segment_id AS segmentId, status FROM job_items ORDER BY job_id, segment_id').all(), [
       { jobId: 'job-1', segmentId: 'segment-1', status: 'cancelled' },
-      { jobId: 'job-2', segmentId: 'segment-1', status: 'cancelled' },
       { jobId: 'job-2', segmentId: 'segment-2', status: 'pending' },
       { jobId: 'job-3', segmentId: 'segment-1', status: 'pending' },
     ]);
@@ -263,7 +262,7 @@ test('manual review keeps the project translating while another job remains acti
   }
 });
 
-test('translation job service serializes concurrent overlap transfers inside the writer transaction', async () => {
+test('translation job service deduplicates concurrent starts inside the writer transaction', async () => {
   const { database, directory } = await createJobDatabase();
   try {
     await database.prepare('INSERT INTO projects(id, status, updated_at) VALUES (?, ?, ?)')
@@ -286,13 +285,13 @@ test('translation job service serializes concurrent overlap transfers inside the
     ]);
 
     assert.equal(first.created, true);
-    assert.equal(second.created, true);
+    assert.equal(second.created, false);
+    assert.equal(second.jobId, first.jobId);
     assert.equal(first.deduplicatedSegmentCount + second.deduplicatedSegmentCount, 1);
     assert.deepEqual(await database.prepare(`
       SELECT job_id AS jobId, status FROM job_items ORDER BY job_id
     `).all(), [
-      { jobId: 'job-a', status: 'cancelled' },
-      { jobId: 'job-b', status: 'pending' },
+      { jobId: 'job-a', status: 'pending' },
     ]);
   } finally {
     await database.close();
@@ -342,6 +341,52 @@ test('translation job service rolls back result clearing when an item insert fai
       status: 'scanned',
       updatedAt: 'before',
     });
+  } finally {
+    await database.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test('rescanning preserves stage 2 failures and user-cancelled work while refreshing historical counts', async () => {
+  const { database, directory } = await createJobDatabase();
+  try {
+    await database.prepare("INSERT INTO projects VALUES ('project-1', 'scanned', 'before')").run();
+    await database.prepare(`INSERT INTO segments(id, project_id, review_status, qa_flags, updated_at, sort_order)
+      VALUES ('segment-1', 'project-1', 'pending', '[]', 'before', 0)`).run();
+    const insertJob = database.prepare(`INSERT INTO jobs(id, project_id, status, scope, model,
+      total_items, failed_items, post_total_items, post_completed_items, post_failed_items,
+      last_error, created_at, updated_at)
+      VALUES (?, 'project-1', ?, 'all-visible', 'fixture', 9, 1, ?, ?, ?, 'previous error', 'before', 'before')`);
+    await insertJob.run('stage-2', 'review_with_errors', 2, 1, 1);
+    await insertJob.run('cancelled', 'cancelled', 0, 0, 0);
+    await insertJob.run('resolved', 'failed', 0, 0, 0);
+    const insertItem = database.prepare(`INSERT INTO job_items(id, job_id, segment_id, status,
+      attempt_count, updated_at, cancel_reason) VALUES (?, ?, 'segment-1', ?, 1, 'before', ?)`);
+    await insertItem.run('completed-item', 'stage-2', 'completed', null);
+    await insertItem.run('cancelled-item', 'cancelled', 'cancelled', 'user');
+    await insertItem.run('resolved-item', 'resolved', 'completed', null);
+
+    const service = createTranslationJobService({
+      database,
+      createId: () => 'unused',
+      clock: () => 'after',
+    });
+    await service.refreshHistoricalJobsAfterScan('project-1');
+    const stage2 = await service.jobById('stage-2');
+    assert.equal(stage2?.status, 'review_with_errors');
+    assert.equal(stage2?.totalItems, 1);
+    assert.equal(stage2?.completedItems, 1);
+    assert.equal(stage2?.failedItems, 0);
+    assert.equal(stage2?.postTotalItems, 2);
+    assert.equal(stage2?.postCompletedItems, 1);
+    assert.equal(stage2?.postFailedItems, 1);
+    assert.equal(stage2?.lastError, 'previous error');
+    const cancelled = await service.jobById('cancelled');
+    assert.equal(cancelled?.status, 'cancelled');
+    assert.equal(cancelled?.totalItems, 1);
+    const resolved = await service.jobById('resolved');
+    assert.equal(resolved?.status, 'review');
+    assert.equal(resolved?.lastError, null);
   } finally {
     await database.close();
     await rm(directory, { recursive: true, force: true });

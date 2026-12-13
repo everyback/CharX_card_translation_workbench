@@ -144,6 +144,12 @@ export class AsyncDatabase {
     }));
   }
 
+  /** Compose application services in one atomic transaction. Any failure must
+   * propagate to the outer owner; this does not create an independent commit. */
+  async unitOfWork<T>(run: () => Promise<T>): Promise<T> {
+    return this.transactionContext.getStore() ? run() : this.transaction(run);
+  }
+
   async close(): Promise<void> {
     await this.withWriterGate(async () => {
       await Promise.all(this.readers.map((reader) => reader.close()));

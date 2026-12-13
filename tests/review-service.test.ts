@@ -19,6 +19,7 @@ async function createReviewDatabase(): Promise<{ database: AsyncDatabase; direct
       original_json TEXT NOT NULL
     );
     CREATE TABLE segments (
+      edit_revision INTEGER DEFAULT 0,
       in_scope INTEGER NOT NULL DEFAULT 1,
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,

@@ -1,0 +1,87 @@
+{
+  "generatedAt": "2026-10-01T20:11:34.965Z",
+  "clients": {
+    "RisuAI": {
+      "commit": "f9728b14c733d073168d8d0c6a8f34f8febf0304",
+      "version": "2026.8.250"
+    },
+    "SillyTavern": {
+      "commit": "06bde939fb1e9c4c8d8641d810f0a916b5bce127",
+      "version": "1.19.0"
+    }
+  },
+  "checks": [
+    {
+      "client": "SillyTavern",
+      "format": "json",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "SillyTavern",
+      "format": "png",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "SillyTavern",
+      "format": "charx",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "SillyTavern",
+      "worldbookScanner": "passed",
+      "positiveKeys": [
+        "forest",
+        "森林"
+      ],
+      "negativeControl": "passed"
+    },
+    {
+      "client": "RisuAI",
+      "format": "json",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "RisuAI",
+      "format": "png",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "RisuAI",
+      "format": "charx",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed"
+    },
+    {
+      "client": "RisuAI",
+      "format": "risum",
+      "import": "passed",
+      "approvedText": "passed",
+      "originalAndAlias": "passed",
+      "assetExtraction": "passed"
+    },
+    {
+      "client": "RisuAI",
+      "worldbookScanner": "passed",
+      "positiveKeys": [
+        "forest",
+        "森林"
+      ],
+      "negativeControl": "passed"
+    }
+  ],
+  "limitations": [
+    "Synthetic fixtures only; no claim of arbitrary-card script, button or live model-request equivalence."
+  ],
+  "method": "Workbench reviewed exports; upstream SillyTavern APIs and browser scanner; upstream RisuAI modules hosted without onboarding UI"
+}

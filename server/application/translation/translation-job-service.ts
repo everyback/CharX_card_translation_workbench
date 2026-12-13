@@ -1,3 +1,5 @@
+import { reconcileReviewedJob, refreshJobCounts } from './job-state.js';
+import { resetDraft } from '../review/segment-state.js';
 import type { AsyncDatabase } from '../../async-db.js';
 import type { JobLanguage } from './job-language.js';
 import { publicJobLanguage } from './job-language.js';
@@ -6,6 +8,8 @@ export interface TranslationJobServiceDependencies {
   database: AsyncDatabase;
   createId: () => string;
   clock: () => string;
+  captureProvider?: () => string;
+  captureModel?: () => string;
   captureLanguage?: (projectId: string) => Promise<JobLanguage>;
 }
 
@@ -37,7 +41,7 @@ export interface TranslationJobService {
 }
 
 export function createTranslationJobService(
-  { database, createId, clock, captureLanguage }: TranslationJobServiceDependencies,
+  { database, createId, clock, captureLanguage, captureProvider, captureModel }: TranslationJobServiceDependencies,
 ): TranslationJobService {
   async function jobById(jobId: string): Promise<Record<string, unknown> | undefined> {
     const row = await database.prepare(`
@@ -101,10 +105,10 @@ export function createTranslationJobService(
     const jobId = createId();
     const timestamp = clock();
     const insertItem = database.prepare(`
-      INSERT INTO job_items(id, job_id, segment_id, status, attempt_count, updated_at)
-      VALUES (?, ?, ?, 'pending', 0, ?)
+      INSERT INTO job_items(id, job_id, segment_id, status, attempt_count, updated_at, segment_revision)
+      VALUES (?, ?, ?, 'pending', 0, ?, (SELECT edit_revision FROM segments WHERE id = ?))
     `);
-    return await database.transaction(async () => {
+    return await database.unitOfWork(async () => {
       const placeholders = uniqueSegmentIds.map(() => '?').join(', ');
       const activeOwners = await database.prepare(`
         SELECT ji.id AS itemId, ji.segment_id AS segmentId, j.id AS jobId
@@ -118,11 +122,17 @@ export function createTranslationJobService(
       `).all(projectId, ...uniqueSegmentIds) as Array<{ itemId: string; segmentId: string; jobId: string }>;
       const activeSegmentIds = new Set(activeOwners.map((row) => row.segmentId));
       const deduplicatedSegmentCount = uniqueSegmentIds.filter((segmentId) => activeSegmentIds.has(segmentId)).length;
-      const affectedJobs = new Set(activeOwners.map((row) => row.jobId));
+      const scheduledIds = resetResults ? uniqueSegmentIds : uniqueSegmentIds.filter(id => !activeSegmentIds.has(id));
+      if (!scheduledIds.length) {
+        return { jobId: activeOwners[0].jobId, created: false, transferredJobIds: [],
+          requestedSegmentCount, scheduledSegmentCount: 0, deduplicatedSegmentCount };
+      }
+      const transfers = resetResults ? activeOwners : [];
+      const affectedJobs = new Set(transfers.map((row) => row.jobId));
 
       // Transfer overlapping work to this new job. Cancelled old items stay
       // as an audit trail, but are no longer eligible for scheduler claims.
-      for (const owner of activeOwners) {
+      for (const owner of transfers) {
         await database.prepare(`
           UPDATE job_items
           SET status = 'cancelled', cancel_reason = 'transferred', last_error = '片段已转移到新的翻译任务', updated_at = ?
@@ -130,27 +140,17 @@ export function createTranslationJobService(
         `).run(timestamp, owner.itemId, owner.jobId);
       }
       for (const oldJobId of affectedJobs) {
-        await database.prepare(`
-          UPDATE jobs SET
-            total_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status <> 'cancelled'),
-            completed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'completed'),
-            failed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'failed'),
-            status = CASE
-              WHEN NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status <> 'cancelled') THEN 'cancelled'
-              ELSE status
-            END,
-            updated_at = ?
-          WHERE id = ?
-        `).run(oldJobId, oldJobId, oldJobId, oldJobId, timestamp, oldJobId);
+        await reconcileReviewedJob(database,oldJobId,timestamp);
       }
 
       if (resetResults) await clearTranslationResults(uniqueSegmentIds, timestamp);
       await database.prepare(`
         INSERT INTO jobs(id, project_id, status, scope, model, total_items, created_at, updated_at, language_config)
         VALUES (?, ?, 'queued', ?, ?, ?, ?, ?, ?)
-      `).run(jobId, projectId, scope, model, uniqueSegmentIds.length, timestamp, timestamp,
+      `).run(jobId, projectId, scope, captureModel?.() ?? model, scheduledIds.length, timestamp, timestamp,
         captureLanguage ? JSON.stringify(await captureLanguage(projectId)) : null);
-      for (const segmentId of uniqueSegmentIds) await insertItem.run(createId(), jobId, segmentId, timestamp);
+      if (captureProvider) await database.prepare('INSERT INTO job_provider_bindings(job_id,identity) VALUES (?,?)').run(jobId,captureProvider());
+      for (const segmentId of scheduledIds) await insertItem.run(createId(), jobId, segmentId, timestamp, segmentId);
       await database.prepare("UPDATE projects SET status = 'translating', updated_at = ? WHERE id = ?")
         .run(timestamp, projectId);
       return {
@@ -158,22 +158,14 @@ export function createTranslationJobService(
         created: true,
         transferredJobIds: [...affectedJobs],
         requestedSegmentCount,
-        scheduledSegmentCount: uniqueSegmentIds.length,
+        scheduledSegmentCount: scheduledIds.length,
         deduplicatedSegmentCount,
       };
     });
   }
 
   async function clearTranslationResults(segmentIds: readonly string[], timestamp = clock()): Promise<void> {
-    const resetSegment = database.prepare(`
-      UPDATE segments SET
-        translated_text = NULL,
-        final_text = NULL,
-        review_status = 'untranslated',
-        qa_flags = '[]',
-        updated_at = ?
-      WHERE id = ?
-    `);
+    const resetSegment = database.prepare(resetDraft);
     const failedJobs = database.prepare(`
       SELECT DISTINCT job_id AS jobId FROM job_items
       WHERE segment_id = ? AND status = 'failed'
@@ -192,24 +184,7 @@ export function createTranslationJobService(
     }
 
     for (const jobId of affectedJobs) {
-      await database.prepare(`
-        UPDATE jobs SET
-          completed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'completed'),
-          failed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'failed'),
-          status = CASE
-            WHEN status IN ('failed', 'review_with_errors')
-              AND NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status = 'failed')
-            THEN 'review'
-            ELSE status
-          END,
-          last_error = CASE
-            WHEN NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status = 'failed')
-            THEN NULL
-            ELSE last_error
-          END,
-          updated_at = ?
-        WHERE id = ?
-      `).run(jobId, jobId, jobId, jobId, timestamp, jobId);
+      await reconcileReviewedJob(database,jobId,timestamp);
     }
   }
 
@@ -220,7 +195,7 @@ export function createTranslationJobService(
    */
   async function cancelActiveJobItemsForManualReview(segmentId: string, pathLabel: string): Promise<void> {
     const timestamp = clock();
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       const jobs = await database.prepare(`
         SELECT DISTINCT ji.job_id AS jobId
         FROM job_items ji
@@ -244,23 +219,7 @@ export function createTranslationJobService(
       `).run(`人工审核已接管段落：${pathLabel}`, timestamp, segmentId);
 
       for (const { jobId } of jobs) {
-        await database.prepare(`
-          UPDATE jobs SET
-            total_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status <> 'cancelled'),
-            completed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'completed'),
-            failed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'failed'),
-            status = CASE
-              WHEN NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status <> 'cancelled') THEN 'cancelled'
-              WHEN NOT EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status IN ('pending', 'running'))
-                THEN CASE
-                  WHEN EXISTS (SELECT 1 FROM job_items WHERE job_id = ? AND status = 'failed') THEN 'review_with_errors'
-                  ELSE 'review'
-                END
-              ELSE status
-            END,
-            updated_at = ?
-          WHERE id = ? AND status IN ('queued', 'running', 'paused')
-        `).run(jobId, jobId, jobId, jobId, jobId, jobId, timestamp, jobId);
+        await reconcileReviewedJob(database,jobId,timestamp);
         await database.prepare('INSERT INTO job_logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)')
           .run(jobId, 'info', `人工审核已接管段落：${pathLabel}`, timestamp);
       }
@@ -290,44 +249,13 @@ export function createTranslationJobService(
     if (!jobs.length) return;
 
     const timestamp = clock();
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       for (const { jobId } of jobs) {
         await database.prepare(`
           UPDATE job_items SET status = 'completed', last_error = NULL, updated_at = ?
           WHERE job_id = ? AND segment_id = ? AND status = 'failed'
         `).run(timestamp, jobId, segmentId);
-        await database.prepare(`
-          UPDATE jobs SET
-            completed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'completed'),
-            failed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'failed'),
-            updated_at = ?
-          WHERE id = ?
-        `).run(jobId, jobId, timestamp, jobId);
-        const counts = await database.prepare(`
-          SELECT
-            SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
-            SUM(CASE WHEN status IN ('pending', 'running') THEN 1 ELSE 0 END) AS remaining
-          FROM job_items WHERE job_id = ?
-        `).get(jobId) as { failed: number; remaining: number };
-        if (Number(counts.remaining) === 0) {
-          const status = Number(counts.failed) > 0 ? 'review_with_errors' : 'review';
-          await database.prepare("UPDATE jobs SET status = ?, updated_at = ? WHERE id = ? AND status NOT IN ('cancelled', 'paused')")
-            .run(status, timestamp, jobId);
-          await database.prepare(`
-            UPDATE projects
-            SET status = CASE
-              WHEN EXISTS (
-                SELECT 1 FROM jobs active
-                WHERE active.project_id = projects.id
-                  AND active.status IN ('queued', 'running', 'paused')
-              ) THEN 'translating'
-              ELSE 'review'
-            END,
-            updated_at = ?
-            WHERE id = (SELECT project_id FROM jobs WHERE id = ?)
-          `)
-            .run(timestamp, jobId);
-        }
+        await reconcileReviewedJob(database,jobId,timestamp);
         await database.prepare('INSERT INTO job_logs(job_id, level, message, created_at) VALUES (?, ?, ?, ?)')
           .run(jobId, 'info', `人工定稿已解决失败段落：${pathLabel}`, timestamp);
       }
@@ -335,31 +263,15 @@ export function createTranslationJobService(
   }
 
   async function refreshHistoricalJobsAfterScan(projectId: string, timestamp = clock()): Promise<void> {
-    const jobs = await database.prepare('SELECT id, status FROM jobs WHERE project_id = ?').all(projectId) as Array<{
-      id: string;
-      status: string;
-    }>;
-    const countsStatement = database.prepare(`
-      SELECT
-        COUNT(*) AS total,
-        SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
-        SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed
-      FROM job_items WHERE job_id = ?
-    `);
-    const update = database.prepare(`
-      UPDATE jobs SET
-        status = ?, total_items = ?, completed_items = ?, failed_items = ?,
-        post_total_items = 0, post_completed_items = 0, post_failed_items = 0,
-        updated_at = ?
-      WHERE id = ?
+    const jobs = await database.prepare('SELECT id FROM jobs WHERE project_id = ?').all(projectId) as Array<{ id: string }>;
+    const reconcile = database.prepare(`
+      UPDATE jobs SET status = 'review', last_error = NULL
+      WHERE id = ? AND status IN ('review_with_errors', 'failed')
+        AND failed_items = 0 AND post_failed_items = 0
     `);
     for (const job of jobs) {
-      const counts = await countsStatement.get(job.id) as { total: number; completed: number | null; failed: number | null };
-      const failed = Number(counts.failed) || 0;
-      const status = failed === 0 && (job.status === 'review_with_errors' || job.status === 'failed')
-        ? 'review'
-        : job.status;
-      await update.run(status, Number(counts.total), Number(counts.completed) || 0, failed, timestamp, job.id);
+      await refreshJobCounts(database, job.id, timestamp);
+      await reconcile.run(job.id);
     }
   }
 

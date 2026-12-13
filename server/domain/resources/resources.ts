@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { strToU8 } from 'fflate';
 import { applyApprovedSegments, isLikelyTranslatableText, type ApplicableSegment, type ScannedSegment } from '../card/card.js';
-import { readCharxEntries, readCharxEntry, writeCharxEntries } from '../card/charx.js';
+import { readCharxEntries, readCharxEntry, writeCharxEntries,visitCharxEntries } from '../card/charx.js';
 import {
   readRisuModuleAsset,
   readRisuModuleAssets,
@@ -63,7 +63,7 @@ export interface ResourceInspection {
 export function scanCharxResourceJson(source: Uint8Array, enabled: boolean): ScannedSegment[] {
   if (!enabled) return [];
   const segments: ScannedSegment[] = [];
-  const archive = readCharxEntries(source);
+  const archive = readCharxEntries(source, name => name !== 'card.json' && name.toLowerCase().endsWith('.json'));
   for (const [entryPath, bytes] of Object.entries(archive)) {
     if (entryPath === 'card.json' || path.extname(entryPath).toLowerCase() !== '.json') continue;
     let document: unknown;
@@ -78,7 +78,7 @@ export function scanCharxResourceJson(source: Uint8Array, enabled: boolean): Sca
 }
 
 export function applyApprovedResourceJson(source: Uint8Array, segments: ApplicableSegment[]): Buffer {
-  const archive = readCharxEntries(source);
+  const archive = readCharxEntries(source, name => name !== 'card.json' && name.toLowerCase().endsWith('.json'));
   const updates: Record<string, Uint8Array> = {};
   const grouped = new Map<string, ApplicableSegment[]>();
   for (const segment of segments) {
@@ -111,19 +111,18 @@ export function inspectCharxResources(
   module: Record<string, unknown> | null,
   sourceFilename: string | null,
 ): ResourceInspection {
-  const archive = readCharxEntries(source);
   const searchable = [
     { value: card, pathLabel: '卡片 JSON' },
     ...(module ? [{ value: module, pathLabel: 'Risu 模块' }] : []),
   ];
-  const resources = Object.entries(archive)
-    .filter(([entryPath]) => !entryPath.endsWith('/') && isResourcePath(entryPath))
-    .filter(([entryPath]) => entryPath !== 'card.json' && entryPath !== 'module.risum')
-    .map(([entryPath, bytes]) => createResource(entryPath, bytes, searchable));
-  if (module && archive['module.risum'] && readRisuModuleAssets(archive['module.risum']).length > 0) {
-    const moduleResources = inspectRisuModuleResources(module, sourceFilename, readRisuModuleAssets(archive['module.risum'])).resources;
-    resources.push(...moduleResources);
-  }
+  const resources:ReturnType<typeof createResource>[]=[];
+  visitCharxEntries(source, name=>name==='module.risum' ? !!module : name!=='card.json' && !name.endsWith('/') && isResourcePath(name),
+    (name,bytes)=>{
+      if(name==='module.risum' && module){
+        const assets=readRisuModuleAssets(bytes);
+        if(assets.length) resources.push(...inspectRisuModuleResources(module,sourceFilename,assets).resources);
+      } else resources.push(createResource(name,bytes,searchable));
+    });
   return summarize('charx', sourceFilename, resources);
 }
 

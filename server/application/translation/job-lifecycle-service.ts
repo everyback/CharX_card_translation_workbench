@@ -1,3 +1,5 @@
+import { refreshJobCounts } from './job-state.js';
+import { publicJobLanguage } from './job-language.js';
 import type { AsyncDatabase } from '../../async-db.js';
 
 export class JobLifecycleError extends Error {
@@ -12,12 +14,24 @@ export function createJobLifecycleService({ database, clock, jobById, abortJob, 
   scheduleJob: (jobId: string) => void;
 }) {
   async function assertCurrentScope(jobId: string) {
-    const row = await database.prepare(`SELECT j.scope AS jobScope, p.scope AS projectScope FROM jobs j
-      JOIN projects p ON p.id = j.project_id WHERE j.id = ?`).get(jobId) as { jobScope: string; projectScope: string } | undefined;
+    const row = await database.prepare(`SELECT j.scope AS jobScope, p.scope AS projectScope,
+      j.language_config, p.source_language, p.target_language, p.language_behavior_mode FROM jobs j
+      JOIN projects p ON p.id = j.project_id WHERE j.id = ?`).get(jobId);
     if (row && row.jobScope !== row.projectScope) throw new JobLifecycleError(409, '项目已按新范围扫描，请启动新任务。');
+    const language = publicJobLanguage(row?.language_config);
+    if (language && (language.sourceLanguage !== row?.source_language ||
+        language.targetLanguage !== row.target_language || language.languageBehaviorMode !== row.language_behavior_mode)) {
+      throw new JobLifecycleError(409, '项目语言设置已变化，请按当前语言启动新任务。');
+    }
   }
 
   async function retireSupersededItems(jobId: string) {
+    await database.prepare(`UPDATE job_items SET status = 'cancelled', cancel_reason = 'manual-review',
+      last_error = '片段已由人工接管', updated_at = ?
+      WHERE job_id = ? AND (status IN ('pending','running','failed') OR (status='cancelled' AND cancel_reason='user'))
+      AND EXISTS (SELECT 1 FROM segments WHERE id = job_items.segment_id AND
+        (review_status='approved' OR NULLIF(TRIM(final_text),'') IS NOT NULL OR edit_revision <> job_items.segment_revision))`)
+      .run(clock(), jobId);
     await database.prepare(`UPDATE job_items SET status = 'cancelled', cancel_reason = 'transferred',
       last_error = '片段已转移到新的翻译任务', updated_at = ?
       WHERE job_id = ? AND status IN ('pending', 'running', 'failed', 'cancelled')
@@ -25,14 +39,6 @@ export function createJobLifecycleService({ database, clock, jobById, abortJob, 
           WHERE newer.segment_id = job_items.segment_id AND newer.job_id <> job_items.job_id
             AND (newer.rowid > job_items.rowid OR (owner.status IN ('queued', 'running', 'paused') AND newer.status <> 'cancelled')))`)
       .run(clock(), jobId);
-  }
-
-  async function refreshCounts(jobId: string) {
-    await database.prepare(`UPDATE jobs SET
-      total_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status <> 'cancelled'),
-      completed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'completed'),
-      failed_items = (SELECT COUNT(*) FROM job_items WHERE job_id = ? AND status = 'failed')
-      WHERE id = ?`).run(jobId, jobId, jobId, jobId);
   }
 
   async function updateStoppedProject(jobId: string, status: 'paused' | 'cancelled') {
@@ -71,11 +77,15 @@ export function createJobLifecycleService({ database, clock, jobById, abortJob, 
         .run(clock(), jobId);
       const remaining = await database.prepare("SELECT COUNT(*) AS count FROM job_items WHERE job_id = ? AND status <> 'cancelled'").get(jobId) as { count: number };
       if (!Number(remaining.count)) throw new JobLifecycleError(409, '任务片段已转移或由人工接管，请使用当前任务。');
-      await refreshCounts(jobId);
+      await refreshJobCounts(database,jobId,clock());
       await database.prepare("UPDATE projects SET status = 'translating', updated_at = ? WHERE id = (SELECT project_id FROM jobs WHERE id = ?)")
         .run(clock(), jobId);
       return await jobById(jobId);
     });
+    // A budget pause allows in-flight work to drain. If resume arrives before
+    // that drain finishes, retire the old execution so the runner queues one
+    // successor instead of coalescing away the resume request.
+    abortJob(jobId);
     scheduleJob(jobId);
     return result;
   }
@@ -91,7 +101,7 @@ export function createJobLifecycleService({ database, clock, jobById, abortJob, 
       if (!Number(owned.count)) throw new JobLifecycleError(409, '任务片段已转移或由人工接管，请使用当前任务。');
       await database.prepare("UPDATE job_items SET status = 'pending', last_error = NULL, updated_at = ? WHERE job_id = ? AND status = 'failed'")
         .run(clock(), jobId);
-      await refreshCounts(jobId);
+      await refreshJobCounts(database,jobId,clock());
       await database.prepare("UPDATE jobs SET status = 'queued', failed_items = 0, post_completed_items = 0, post_failed_items = 0, last_error = NULL, updated_at = ? WHERE id = ?")
         .run(clock(), jobId);
       await database.prepare("UPDATE projects SET status = 'translating', updated_at = ? WHERE id = (SELECT project_id FROM jobs WHERE id = ?)")

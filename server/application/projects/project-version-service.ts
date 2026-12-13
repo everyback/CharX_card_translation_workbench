@@ -1,3 +1,4 @@
+import { reuseDraft } from '../review/segment-state.js';
 import type { AsyncDatabase } from '../../async-db.js';
 import type { CreateProjectInput } from './project-service.js';
 import { matchVersionFields, type VersionField, type VersionMatch, type VersionSource } from '../../domain/card/version-matching.js';
@@ -50,6 +51,11 @@ export function createProjectVersionService(deps: {
         const terms = await database.prepare('SELECT * FROM glossary_terms WHERE project_id = ?').all(baseId);
         for (const term of terms) await database.prepare(`INSERT INTO glossary_terms(id, project_id, source_text, target_text, notes, case_sensitive, created_at, updated_at)
           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`).run(deps.createId(), createdId, term.source_text, term.target_text, term.notes, term.case_sensitive, clock(), clock());
+        // Carry explicit sharing choices and budget defaults into the new version.
+        await database.prepare(`INSERT INTO project_library_links(project_id,source_project_id)
+          SELECT ?,source_project_id FROM project_library_links WHERE project_id=?`).run(createdId, baseId);
+        await database.prepare(`INSERT INTO project_request_budgets(project_id,request_limit,token_limit,input_price,output_price)
+          SELECT ?,request_limit,token_limit,input_price,output_price FROM project_request_budgets WHERE project_id=?`).run(createdId, baseId);
         return createdId;
       });
     } catch (error) {
@@ -91,8 +97,7 @@ export function createProjectVersionService(deps: {
   async function writeReusedFields(baseVersionId: string, candidates: ReusableField[]): Promise<number> {
     let count = 0;
     for (const { current, previous, translation } of candidates) {
-      const updated = await database.prepare(`UPDATE segments SET translated_text = ?, review_status = 'pending', updated_at = ?
-        WHERE id = ? AND review_status = 'untranslated' AND translated_text IS NULL AND final_text IS NULL`).run(translation, clock(), current.id);
+      const updated = await database.prepare(reuseDraft).run(translation, clock(), current.id);
       if (!updated.changes) continue;
       await database.prepare(`INSERT INTO segment_version_origins(segment_id, base_version_id, base_segment_id, source_text, translation_text, created_at)
         VALUES (?, ?, ?, ?, ?, ?)

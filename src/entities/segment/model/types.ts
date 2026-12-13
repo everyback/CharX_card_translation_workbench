@@ -2,6 +2,7 @@ import type { ControlReference } from '@/shared/model/control-reference';
 
 export interface Segment {
   id: string;
+  editRevision: number;
   pathLabel: string;
   category: string;
   kind: string;

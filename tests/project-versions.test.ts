@@ -47,19 +47,13 @@ test('anonymous objects can move only when the complete object is unchanged', ()
 
 test('version import, reuse, isolation, protection and rollback through HTTP', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'ctw-versions-'));
-  const previousCwd = process.cwd();
   const savedEnv = { ...process.env };
-  process.chdir(directory);
   process.env.WORKBENCH_EMBEDDED = '1';
   process.env.WORKBENCH_DATA_DIR = directory;
   process.env.WORKBENCH_DB_PATH = path.join(directory, 'fixture.sqlite');
   const { startWorkbenchServer, stopWorkbenchServer } = await import('../server/routes/api.js');
   const { db } = await import('../server/db.js');
-  const probe = createServer();
-  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
-  const port = (probe.address() as { port: number }).port;
-  await new Promise<void>(resolve => probe.close(() => resolve()));
-  const { address } = await startWorkbenchServer({ host: '127.0.0.1', port });
+  const { address } = await startWorkbenchServer({ host: '127.0.0.1', port: 0 });
   const request = async (url: string, method = 'GET', payload?: unknown) => {
     const response = await fetch(address + url, { method, headers: payload === undefined ? undefined : { 'content-type': 'application/json' }, body: payload === undefined ? undefined : JSON.stringify(payload) });
     const body = await response.text(); return { statusCode: response.status, body, json: () => JSON.parse(body) };
@@ -242,9 +236,9 @@ test('version import, reuse, isolation, protection and rollback through HTTP', a
       assert.equal((await request('/api/projects/missing/versions/reuse', 'POST')).statusCode, 404);
     });
   } finally {
-    await stopWorkbenchServer(); process.chdir(previousCwd);
+    await stopWorkbenchServer();
     for (const key of Object.keys(process.env)) if (!(key in savedEnv)) delete process.env[key];
     Object.assign(process.env, savedEnv);
-    await rm(directory, { recursive: true, force: true });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });

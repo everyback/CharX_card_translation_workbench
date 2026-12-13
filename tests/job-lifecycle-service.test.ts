@@ -6,6 +6,8 @@ import path from 'node:path';
 import test from 'node:test';
 import { AsyncDatabase } from '../server/async-db.js';
 import { createJobLifecycleService } from '../server/application/translation/job-lifecycle-service.js';
+import { JobRunner } from '../server/application/translation/job-runner.js';
+import { setImmediate as tick } from 'node:timers/promises';
 
 async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory: string }> {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'ctw-job-service-'));
@@ -13,6 +15,7 @@ async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory
   await database.exec(`
     PRAGMA foreign_keys = ON;
     CREATE TABLE projects (
+      source_language TEXT, target_language TEXT, language_behavior_mode TEXT,
       scope TEXT NOT NULL DEFAULT 'all-visible',
       id TEXT PRIMARY KEY,
       status TEXT NOT NULL,
@@ -26,14 +29,14 @@ async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory
       review_status TEXT NOT NULL,
       qa_flags TEXT NOT NULL,
       updated_at TEXT NOT NULL,
-      sort_order INTEGER NOT NULL
+      sort_order INTEGER NOT NULL, edit_revision INTEGER DEFAULT 0
     );
     CREATE TABLE jobs (
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL REFERENCES projects(id),
       status TEXT NOT NULL,
       scope TEXT NOT NULL,
-      model TEXT NOT NULL,
+      model TEXT NOT NULL, language_config TEXT,
       total_items INTEGER NOT NULL,
       completed_items INTEGER NOT NULL DEFAULT 0,
       failed_items INTEGER NOT NULL DEFAULT 0,
@@ -52,7 +55,7 @@ async function createJobDatabase(): Promise<{ database: AsyncDatabase; directory
       attempt_count INTEGER NOT NULL,
       last_error TEXT,
       updated_at TEXT NOT NULL,
-      cancel_reason TEXT,
+      cancel_reason TEXT, segment_revision INTEGER DEFAULT 0,
       UNIQUE(job_id, segment_id)
     );
     CREATE TABLE job_logs (
@@ -71,9 +74,9 @@ async function fixture() {
   const { database, directory } = await createJobDatabase();
   await database.exec(`
     INSERT INTO projects (id, status, updated_at) VALUES ('p', 'translating', 'before');
-    INSERT INTO segments VALUES ('s','p',NULL,NULL,'untranslated','[]','before',0);
-    INSERT INTO jobs VALUES ('j','p','running','all-visible','mock',1,0,0,1,0,0,NULL,'before','before');
-    INSERT INTO job_items VALUES ('i','j','s','running',1,NULL,'before',NULL);
+    INSERT INTO segments VALUES ('s','p',NULL,NULL,'untranslated','[]','before',0,0);
+    INSERT INTO jobs VALUES ('j','p','running','all-visible','mock',NULL,1,0,0,1,0,0,NULL,'before','before');
+    INSERT INTO job_items VALUES ('i','j','s','running',1,NULL,'before',NULL,0);
   `);
   const effects: string[] = [];
   const service = createJobLifecycleService({ database, clock: () => 'after',
@@ -94,10 +97,32 @@ test('pause and resume preserve completed work and move job and items together',
     assert.deepEqual(f.effects, ['abort']);
     assert.equal((await f.service.resume('j'))?.status, 'queued');
     assert.equal((await f.database.prepare('SELECT status FROM projects').get())?.status, 'translating');
-    assert.deepEqual(f.effects, ['abort', 'schedule']);
+    assert.deepEqual(f.effects, ['abort', 'abort', 'schedule']);
     await assert.rejects(f.service.resume('j'), /不能继续/);
-    assert.deepEqual(f.effects, ['abort', 'schedule']);
+    assert.deepEqual(f.effects, ['abort', 'abort', 'schedule']);
   } finally { await f.close(); }
+});
+
+test('resuming a budget-paused job while its old execution drains schedules a successor', async () => {
+  const f = await fixture();
+  const drained = Promise.withResolvers<void>(), resumed = Promise.withResolvers<void>();
+  const signals: AbortSignal[] = [];
+  const runner = new JobRunner(async (_id, signal) => {
+    signals.push(signal);
+    if (signals.length === 1) await drained.promise; else resumed.resolve();
+  }, assert.fail);
+  const service = createJobLifecycleService({ database: f.database, clock: () => 'after',
+    jobById: id => f.database.prepare('SELECT * FROM jobs WHERE id=?').get(id),
+    abortJob: id => runner.abort(id), scheduleJob: id => runner.schedule(id),
+  });
+  try {
+    runner.schedule('j'); await tick();
+    await f.database.prepare("UPDATE jobs SET status='paused' WHERE id='j'").run();
+    await service.resume('j');
+    assert.equal(signals.length, 1); assert.equal(signals[0].aborted, true);
+    drained.resolve(); await resumed.promise;
+    assert.equal(signals.length, 2); assert.equal(signals[1].aborted, false);
+  } finally { drained.resolve(); await f.close(); }
 });
 
 test('failed lifecycle transaction rolls back all changes without aborting a running job', async () => {
@@ -126,7 +151,7 @@ test('cancellation is atomic and postprocessing cannot restart a cancelled job',
 test('cancelling one job does not hide another active job in the project list', async () => {
   const f = await fixture();
   try {
-    await f.database.exec(`INSERT INTO jobs VALUES ('other','p','running','all-visible','mock',1,0,0,1,0,0,NULL,'later','later');`);
+    await f.database.exec(`INSERT INTO jobs VALUES ('other','p','running','all-visible','mock',NULL,1,0,0,1,0,0,NULL,'later','later');`);
     await f.service.cancel('j');
     assert.equal((await f.database.prepare('SELECT status FROM projects').get())?.status, 'translating');
   } finally { await f.close(); }
@@ -166,10 +191,10 @@ test('resume cannot resurrect transferred or manually reviewed items, including 
   try {
     await f.service.pause('j');
     await f.database.exec(`
-      INSERT INTO segments VALUES ('keep','p',NULL,NULL,'untranslated','[]','before',1);
-      INSERT INTO job_items VALUES ('keep-item','j','keep','pending',0,NULL,'before',NULL);
-      INSERT INTO jobs VALUES ('next','p','review','all-visible','mock',1,1,0,0,0,0,NULL,'later','later');
-      INSERT INTO job_items VALUES ('next-item','next','s','completed',1,NULL,'later',NULL);
+      INSERT INTO segments VALUES ('keep','p',NULL,NULL,'untranslated','[]','before',1,0);
+      INSERT INTO job_items VALUES ('keep-item','j','keep','pending',0,NULL,'before',NULL,0);
+      INSERT INTO jobs VALUES ('next','p','review','all-visible','mock',NULL,1,1,0,0,0,0,NULL,'later','later');
+      INSERT INTO job_items VALUES ('next-item','next','s','completed',1,NULL,'later',NULL,0);
       UPDATE job_items SET status = 'cancelled', cancel_reason = 'transferred' WHERE id = 'i';
     `);
     await f.service.resume('j');
@@ -180,4 +205,16 @@ test('resume cannot resurrect transferred or manually reviewed items, including 
     await assert.rejects(f.service.resume('j'), /已转移或由人工接管/);
     assert.equal((await f.database.prepare("SELECT status FROM jobs WHERE id='j'").get())?.status, 'paused');
   } finally { await f.close(); }
+});
+
+test('all resume paths reject a changed project language before queuing',async()=>{
+  const f=await fixture();
+  try {
+    await f.database.exec("UPDATE projects SET source_language='en', target_language='ja', language_behavior_mode='target'");
+    await f.database.prepare('UPDATE jobs SET language_config=?').run(JSON.stringify({sourceLanguage:'en',targetLanguage:'zh-CN',fallbackLanguage:'en',languageBehaviorMode:'target'}));
+    for (const action of [f.service.resume,f.service.retryFailed,f.service.rerunPostprocessing]) {
+      await assert.rejects(action('j'), /语言设置/);
+    }
+    assert.deepEqual(f.effects,[]);
+  } finally {await f.close();}
 });

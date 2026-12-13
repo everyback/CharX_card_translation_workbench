@@ -1,4 +1,18 @@
+import {manualHistory} from '../repositories/manual-history.js';
+import { changeManualDrafts, checkSelectedRevisions } from '../application/review/segment-state.js';
+import { parseProjectCharx,runCharx } from '../application/export/charx-operations.js';
+import { createSegmentReviewService } from '../application/review/segment-review-service.js';
+import { registerWorkflowTools } from './workflow-tools.js';
+import { createBatchWorkflowService } from '../application/translation/batch-workflow-service.js';
+import { createContentInspectionService } from '../application/export/content-inspection-service.js';
+import { createProjectScanWorkflow } from '../application/scanning/project-scan-workflow.js';
+import { createProjectTranslationWorkflow } from '../application/translation/project-translation-workflow.js';
+import { currentProviderIdentity } from '../scheduler.js';
 import { createJobLifecycleService } from '../application/translation/job-lifecycle-service.js';
+import { registerLocalizationRoutes } from './localization.js';
+import { createTranslationLibraryService } from '../application/translation/translation-library-service.js';
+import { createRequestUsageService } from '../application/translation/request-usage-service.js';
+import { createCompatibilityService } from '../application/export/compatibility-service.js';
 import { projectJobLanguage } from '../application/translation/job-language.js';
 import { registerJobRoutes } from './jobs.js';
 import { registerIdentifierRepairRoutes } from './identifier-repair.js';
@@ -27,7 +41,6 @@ import {
   isSafeRisuDisplayFormattingRegexChange,
   isRegexValidationOverrideActive,
   isZeroWidthCardinalityTrigger,
-  missingProtectedFragments,
   risuControlReferences,
   risuTranslationControlFragments,
   scanCard,
@@ -41,9 +54,7 @@ import {
   type ScopePreset,
 } from '../domain/card/card.js';
 import {
-  findCharxCover,
   isRisuModuleLorebookMirrorPath,
-  parseCharx,
 } from '../domain/card/charx.js';
 import { parseCardPng } from '../domain/card/png.js';
 import { inspectProjectOverview } from '../domain/card/tavern-card.js';
@@ -68,9 +79,8 @@ import {
   type PortraitRouterRepairOverride,
 } from '../domain/lua/portrait-router-repair.js';
 import { applyRisuModuleSegments, detectRisuPortraitRouting, replaceRisuLuaLine, validateRisuLuaChanges } from '../domain/lua/risu-lua.js';
-import { inspectCharxResources, inspectRisuModuleResourcesStreaming, readResourceBytes, resourceContentType, scanCharxResourceJson } from '../domain/resources/resources.js';
+import { inspectRisuModuleResourcesStreaming, readResourceBytes, resourceContentType } from '../domain/resources/resources.js';
 import { editImageText } from '../domain/resources/image-edit.js';
-import { protocolFieldReplacementIssue } from '../domain/protocol/protocol.js';
 import {
   approvedProtocolRules,
   discoverAndStoreProtocols,
@@ -81,7 +91,6 @@ import {
   updateProtocolSchema,
 } from '../application/protocol/protocol-service.js';
 import { abortJob, analyzeProtocolSemantics, analyzeRisuRegexLanguageCoverage, buildRegexWhitespaceProbe, collectRegexCoveragePairs, collectRegexCoveragePairsWithPatterns, privateImageSettings, publicSettings, recoverInterruptedJobs, regexLanguagePayloadSummary, scheduleJob, segmentRuntimeNames, splitRegexLanguageEntries, translateRuntimeAliases, type RisuRegexLanguageEntry } from '../scheduler.js';
-import { languageBehaviorDirectiveIssue } from '../domain/translation/language-directives.js';
 import { workbenchConfig } from '../../config/workbench.js';
 import { PROJECT_TITLE_COLUMNS, PROJECT_VERSION_COLUMNS } from '../repositories/project-queries.js';
 import { createProjectVersionService, ProjectVersionError } from '../application/projects/project-version-service.js';
@@ -92,16 +101,10 @@ import { createExportService, ProjectWorkflowError } from '../application/export
 import { createNamespaceReviewService } from '../application/export/namespace-review-service.js';
 import {
   createReviewService,
-  describeMissingProtectedFragments,
-  protectedTranslationFragments,
 } from '../application/review/review-service.js';
 import {
-  hasLanguageBehaviorConfirmation,
-  hasProtectionConfirmation,
-  isReviewProblemQaFlag,
   LANGUAGE_BEHAVIOR_CONFIRMATION_FLAG,
   parsePathJson,
-  protectionConfirmationFlag,
   PROTECTION_CONFIRMATION_FLAG_PREFIX,
   safeArray,
 } from '../application/review/review-metadata.js';
@@ -123,6 +126,8 @@ await app.register(multipart, { limits: { fileSize: uploadBytes, files: 1 } });
 registerIdentifierRepairRoutes(app, uploadBytes);
 const controlReferenceCache = new Map<string, RisuControlReference[]>();
 const translationJobs = createTranslationJobService({ database: db, createId: id, clock: now,
+  captureProvider: currentProviderIdentity,
+  captureModel: () => publicSettings().model,
   captureLanguage: projectId => projectJobLanguage(db, projectId, publicSettings()),
 });
 const scanService = createScanService({
@@ -150,6 +155,7 @@ const reviewService = createReviewService({
   cancelActiveJobItemsForManualReview: translationJobs.cancelActiveJobItemsForManualReview,
   resolveFailedJobItems: translationJobs.resolveFailedJobItems,
 });
+const reviewSegment = createSegmentReviewService({ db, now, translationJobs, reviewService, controlReferencesForProject });
 const exportService = createExportService({
   database: db,
   clock: now,
@@ -160,7 +166,16 @@ const exportService = createExportService({
 registerJobRoutes(app, createJobLifecycleService({
   database: db, clock: now, jobById: translationJobs.jobById, abortJob, scheduleJob,
 }));
+const scanProject = createProjectScanWorkflow({ database:db, scanService, namespaceReviewService, discoverAndStoreProtocols, approvedProtocolRules });
+const startProjectTranslation = createProjectTranslationWorkflow({ database:db, jobs:translationJobs, settings:publicSettings, scheduleJob });
+registerWorkflowTools(app, { inspection:createContentInspectionService(db),batch:createBatchWorkflowService({database:db,clock:now,provider:currentProviderIdentity,scan:scanProject,start:startProjectTranslation,exportProject:id=>exportService.exportProject(id)}) });
 registerSystemRoutes(app);
+registerLocalizationRoutes(app, {
+  database: db,
+  library: createTranslationLibraryService({ database: db, clock: now, references: controlReferencesForProject }),
+  usage: createRequestUsageService(db, now),
+  compatibility: createCompatibilityService({ database: db, clock: now, exportProject: id => exportService.exportProject(id) }),
+});
 registerPatchRoutes(app);
 registerRemotePatchRoutes(app);
 
@@ -233,7 +248,7 @@ app.post<{ Querystring: { baseVersionId?: string; versionLabel?: string } }>('/a
       return reply.code(201).send(await projectById(projectId));
     }
     if (extension === '.charx') {
-      const parsed = parseCharx(buffer);
+      const parsed = await parseProjectCharx(buffer);
       const projectId = await importProject({
         name: cardName(parsed.card), sourceFormat: 'charx', card: parsed.card,
         module: parsed.module, filename: part.filename, blob: buffer,
@@ -370,7 +385,7 @@ app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/overview', 
       sourceFormat,
       fileBytes: Number(row.sourceBytes) || inspection.jsonBytes + inspection.moduleJsonBytes,
       previewAvailable: sourceFormat === 'png' && Number(row.sourceBytes) > 0
-        || sourceFormat === 'charx' && Boolean(sourceBlob && findCharxCover(sourceBlob)),
+        || sourceFormat === 'charx' && Boolean(sourceBlob && await runCharx('cover',sourceBlob)),
       ...inspection,
     });
   } catch (error) {
@@ -388,7 +403,7 @@ app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/cover', asy
     ? row.sourceBlob
     : row.sourceStoragePath ? await readStoredFile(row.sourceStoragePath) : null;
   if (row.sourceFormat === 'charx' && sourceBlob) {
-    const cover = findCharxCover(sourceBlob);
+    const cover = await runCharx('cover',sourceBlob);
     if (cover) {
       return reply.header('Content-Type', cover.mimeType)
         .header('Cache-Control', 'private, max-age=3600')
@@ -456,7 +471,7 @@ app.get<{ Params: { projectId: string } }>('/api/projects/:projectId/resources',
     let inspection;
     const sourceBlob = row.sourceBlob || (row.sourceStoragePath ? await readStoredFile(row.sourceStoragePath) : null);
     if (row.sourceFormat === 'charx' && sourceBlob) {
-      inspection = inspectCharxResources(sourceBlob, card, module, row.sourceFilename ?? null);
+      inspection = await runCharx('resources',sourceBlob, card, module, row.sourceFilename ?? null);
     } else if (row.sourceFormat === 'risum' && module) {
       inspection = await inspectRisuModuleResourcesStreaming(
         module,
@@ -1613,107 +1628,15 @@ app.delete<{ Params: { termId: string } }>('/api/glossary/:termId', async (reque
 });
 
 app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/scan', async (request, reply) => {
-  const body = asRecord(request.body);
-  const scope = normalizeScope(text(body.scope));
-  const row = await db.prepare(`
-    SELECT original_json, original_module_json, source_format, source_blob, source_language AS sourceLanguage,
-      source_storage_path AS sourceStoragePath
-    FROM projects WHERE id = ?
-  `).get(request.params.projectId) as {
-    original_json: string;
-    original_module_json: string | null;
-    source_format: string;
-    source_blob: Uint8Array | null;
-    sourceLanguage: string;
-    sourceStoragePath: string | null;
-  } | undefined;
-  if (!row) return reply.code(404).send({ error: '项目不存在。' });
-  const active = await db.prepare("SELECT COUNT(*) AS count FROM jobs WHERE project_id = ? AND status IN ('queued', 'running', 'paused')")
-    .get(request.params.projectId) as { count: number };
-  if (Number(active.count) > 0) return reply.code(409).send({ error: '请先结束当前翻译任务再重新扫描。' });
-
-  const card = JSON.parse(row.original_json) as Record<string, unknown>;
-  let module = row.original_module_json
-    ? JSON.parse(row.original_module_json) as Record<string, unknown>
-    : null;
-  const sourceBlob = row.source_blob || (row.sourceStoragePath ? await readStoredFile(row.sourceStoragePath) : null);
-  if (!module && row.source_format === 'charx' && sourceBlob) {
-    module = parseCharx(sourceBlob).module;
-    if (module) {
-      const serialized = JSON.stringify(module);
-      await db.prepare('UPDATE projects SET original_module_json = ?, draft_module_json = ? WHERE id = ?')
-        .run(serialized, serialized, request.params.projectId);
-    }
-  }
-  const controlLiterals = module ? risuTranslationControlFragments(module) : [];
-  const protocolDiscovery = await discoverAndStoreProtocols(request.params.projectId, card, module);
-  const protocolRules = await approvedProtocolRules(request.params.projectId);
-  const runtimeRisks = module ? detectRisuRuntimeRisks(module) : [];
-  const scanInventory = (scanScope: ScopePreset) => {
-    const moduleSegments = module
-      ? scanRisuModule(module, scanScope, protocolRules).filter((segment) => !(
-          row.source_format === 'charx' && isRisuModuleLorebookMirrorPath(card, segment.path)
-        ))
-      : [];
-    const segments = [
-      ...(row.source_format === 'risum'
-        ? []
-        : row.source_format === 'st-preset'
-          // The generic walker would also offer `role` / `identifier` / sampler
-          // keywords for translation, which corrupts the preset.
-          ? scanStPreset(card, scanScope)
-          : scanCard(card, scanScope, controlLiterals, protocolRules, row.sourceLanguage)),
-      ...moduleSegments,
-      ...(row.source_format === 'charx' && sourceBlob
-        ? scanCharxResourceJson(sourceBlob, scanScope === 'all')
-        : []),
-    ];
-    return segments;
-  };
-  const segments = scanInventory(scope);
-  const replacement = await scanService.replaceScannedSegments(request.params.projectId, scope, segments,
-    scope === 'all' ? segments : scanInventory('all'));
-  await namespaceReviewService.ensureReviewItem(request.params.projectId);
-  return {
-    ok: true,
-    scope,
-    ...replacement,
-    protocolCount: protocolDiscovery.schemaCount,
-    pendingProtocolCount: protocolDiscovery.pendingCount,
-    runtimeRiskCount: runtimeRisks.length,
-    runtimeRiskPaths: runtimeRisks.map((risk) => `${risk.pathLabel}：${risk.message}`),
-  };
+  try { return await scanProject(request.params.projectId, normalizeScope(text(asRecord(request.body).scope))); }
+  catch (error) { return sendWorkflowError(reply, error); }
 });
 
-app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/jobs', async (request, reply) => {
-  const project = await projectById(request.params.projectId);
-  if (!project) return reply.code(404).send({ error: '项目不存在。' });
-  const expectedScope = text(asRecord(request.body).scope);
-  if (project.status === 'new' || (expectedScope && expectedScope !== project.scope)) {
-    return reply.code(409).send({ error: '翻译范围已变化，请先按所选范围重新扫描。', code: 'SCAN_SCOPE_CHANGED' });
-  }
-  const settings = publicSettings();
-  if (!settings.apiKeyConfigured || !settings.model) {
-    return reply.code(400).send({ error: '请先在模型设置中配置 API Key 和模型名称。' });
-  }
-
-  const segmentRows = await db.prepare(`
-    SELECT id FROM segments
-    WHERE project_id = ? AND in_scope = 1 AND included = 1 AND review_status IN ('untranslated', 'rejected')
-      AND path_label <> '$module.namespace'
-    ORDER BY sort_order
-  `).all(request.params.projectId) as Array<{ id: string }>;
-  if (!segmentRows.length) return reply.code(400).send({ error: '没有待翻译的已选段落。' });
-
-  const creation = await translationJobs.createTranslationJob(
-    request.params.projectId,
-    String(project.scope),
-    settings.model,
-    segmentRows.map((segment) => segment.id),
-    false,
-  );
-  if (creation.created) scheduleJob(creation.jobId);
-  return reply.code(creation.created ? 201 : 200).send(await translationJobs.jobById(creation.jobId));
+app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/jobs', async (request,reply) => {
+  try {
+    const result = await startProjectTranslation(request.params.projectId,text(asRecord(request.body).scope));
+    return reply.code(201).send(result);
+  } catch (error) { return sendWorkflowError(reply, error); }
 });
 
 app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/retranslate', async (request, reply) => {
@@ -1729,13 +1652,16 @@ app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/retranslat
   const segmentIds = await translationJobs.existingProjectSegmentIds(request.params.projectId, requestedIds);
   if (!segmentIds.length) return reply.code(400).send({ error: '所选段落不属于当前项目。' });
 
-  const creation = await translationJobs.createTranslationJob(
+  const creation = await db.transaction(async () => {
+    await checkSelectedRevisions(db, request.params.projectId, segmentIds, body.expectedRevisions);
+    return translationJobs.createTranslationJob(
     request.params.projectId,
     String(project.scope),
     settings.model,
     segmentIds,
     true,
   );
+  });
   if (creation.created) scheduleJob(creation.jobId);
   return reply.code(creation.created ? 201 : 200).send(await translationJobs.jobById(creation.jobId));
 });
@@ -1779,110 +1705,21 @@ app.get<{ Params: { jobId: string } }>('/api/jobs/:jobId', async (request, reply
   return { ...job, logs };
 });
 
+app.get<{Params:{segmentId:string};Querystring:{before?:string}}>('/api/segments/:segmentId/history', async (request,reply) => {
+  reply.header('Cache-Control','no-store');
+  return manualHistory(db,request.params.segmentId,request.query.before);
+});
+
 app.patch<{ Params: { segmentId: string } }>('/api/segments/:segmentId', async (request, reply) => {
   const body = asRecord(request.body);
-  const current = await db.prepare('SELECT * FROM segments WHERE id = ?').get(request.params.segmentId) as Record<string, unknown> | undefined;
-  if (!current) return reply.code(404).send({ error: '段落不存在。' });
-  const finalText = typeof body.finalText === 'string'
-    ? body.finalText
-    : typeof current.final_text === 'string' ? current.final_text : null;
-  const reviewStatusValue = text(body.reviewStatus);
-  const reviewStatusProvided = ['untranslated', 'pending', 'approved', 'rejected'].includes(reviewStatusValue);
-  const reviewStatus = reviewStatusProvided
-    ? reviewStatusValue
-    : String(current.review_status);
-  const included = typeof body.included === 'boolean' ? Number(body.included) : Number(current.included);
-  const effectiveText = String(finalText || current.translated_text || '').trim();
-  const currentEffectiveText = String(current.final_text || current.translated_text || '').trim();
-  const confirmLanguageIssue = body.confirmLanguageIssue === true;
-  const confirmProtectionIssue = body.confirmProtectionIssue === true;
-  let languageBehaviorConfirmed = false;
-  let protectionIssueConfirmed = false;
-  if (reviewStatus === 'approved' && !effectiveText) {
-    return reply.code(400).send({ error: '通过前请填写人工定稿或机器译文。' });
-  }
-  if (reviewStatus === 'approved' && String(current.kind) === 'protocol-field') {
-    const issue = protocolFieldReplacementIssue(
-      effectiveText,
-      String(current.protocol_delimiter || ''),
-      String(current.source_text),
-    );
-    if (issue) return reply.code(400).send({ error: issue });
-  }
-  if (reviewStatus === 'approved') {
-    const project = await db.prepare('SELECT target_language AS targetLanguage, language_behavior_mode AS mode FROM projects WHERE id = ?')
-      .get(String(current.project_id)) as { targetLanguage?: string; mode?: string } | undefined;
-    if (project?.mode !== 'preserve') {
-      const issue = languageBehaviorDirectiveIssue(effectiveText, String(project?.targetLanguage || 'zh-CN'));
-      if (issue) {
-        const sameText = effectiveText === currentEffectiveText;
-        const alreadyConfirmed = String(current.review_status) === 'approved'
-          && sameText
-          && hasLanguageBehaviorConfirmation(current.qa_flags);
-        if (!confirmLanguageIssue && !alreadyConfirmed) {
-          const qaFlag = `卡片语言设定待确认：${issue}`;
-          await reviewService.appendSegmentQaFlag(request.params.segmentId, qaFlag);
-          return reply.code(409).send({
-            code: 'LANGUAGE_BEHAVIOR_CONFIRM_REQUIRED',
-            error: `${issue}。这条内容可能是卡片明确指定的专用语言，或属于语言选择项目；确认后可保留原设定并通过。`,
-            issue,
-            qaFlag,
-          });
-        }
-        languageBehaviorConfirmed = true;
-      }
-    }
-  }
-  if (reviewStatus === 'approved') {
-    const references = await controlReferencesForProject(String(current.project_id));
-    const segmentPath = parsePathJson(String(current.path_json));
-    const protectedLiterals = protectedTranslationFragments(
-      String(current.source_text), references, segmentPath, String(current.kind),
-    );
-    const missingFragments = missingProtectedFragments(
-      String(current.source_text), effectiveText, protectedLiterals,
-    );
-    if (missingFragments.length > 0) {
-      const missingDetails = describeMissingProtectedFragments(missingFragments, references);
-      const shownDetails = missingDetails.slice(0, 8)
-        .map((item) => `- ${item.kind}：${item.value}${item.count > 1 ? ` ×${item.count}` : ''}${item.referencePaths.length ? `（引用：${item.referencePaths.join('、')}）` : ''}`)
-        .join('\n');
-      const omitted = missingDetails.length - Math.min(missingDetails.length, 8);
-      const qaFlag = `保护结构缺失（${missingFragments.length} 项）：${missingDetails.slice(0, 3).map((item) => item.value).join('、')}`;
-      const alreadyConfirmed = String(current.review_status) === 'approved'
-        && effectiveText === currentEffectiveText
-        && hasProtectionConfirmation(current.qa_flags, effectiveText);
-      if (!confirmProtectionIssue && !alreadyConfirmed) {
-        await reviewService.appendSegmentQaFlag(request.params.segmentId, qaFlag);
-        return reply.code(409).send({
-          code: 'PROTECTED_FRAGMENTS_CONFIRM_REQUIRED',
-          error: `人工定稿与原文的受保护内容不一致：${current.path_label} 缺少 ${missingFragments.length} 个受保护结构或脚本引用。\n缺少内容：\n${shownDetails}${omitted > 0 ? `\n- 另有 ${omitted} 项未展开` : ''}\n建议先载入原文并只修改可见文字；如果这些内容确实需要翻译或删除，可以确认本次变更后通过。`,
-          pathLabel: String(current.path_label),
-          missingFragments: missingDetails,
-          qaFlag,
-        });
-      }
-      protectionIssueConfirmed = true;
-    }
-  }
-  const qaFlags = safeArray(current.qa_flags).map(String)
-    .filter((flag) => flag !== LANGUAGE_BEHAVIOR_CONFIRMATION_FLAG)
-    .filter((flag) => !flag.startsWith(PROTECTION_CONFIRMATION_FLAG_PREFIX))
-    .filter((flag) => reviewStatus !== 'approved' || !isReviewProblemQaFlag(flag));
-  if (reviewStatus === 'approved' && languageBehaviorConfirmed) qaFlags.push(LANGUAGE_BEHAVIOR_CONFIRMATION_FLAG);
-  if (reviewStatus === 'approved' && protectionIssueConfirmed) qaFlags.push(protectionConfirmationFlag(effectiveText));
-  if (typeof body.finalText === 'string' || reviewStatusProvided) {
-    await translationJobs.cancelActiveJobItemsForManualReview(request.params.segmentId, String(current.path_label));
-  }
-  await db.prepare('UPDATE segments SET final_text = ?, review_status = ?, included = ?, qa_flags = ?, updated_at = ? WHERE id = ?')
-    .run(finalText, reviewStatus, included, JSON.stringify(qaFlags), now(), request.params.segmentId);
-  if (reviewStatus === 'approved') await translationJobs.resolveFailedJobItems(request.params.segmentId, String(current.path_label));
-  const references = await controlReferencesForProject(String(current.project_id));
+  const result = await reviewSegment(request.params.segmentId, body);
+  if ('status' in result) return reply.code(result.status).send(result.body);
+  const references = await controlReferencesForProject(result.projectId);
   return normalizeSegment(await db.prepare(`
     SELECT s.id, s.path_json AS pathJson, s.path_label AS pathLabel, s.category, s.kind, s.source_text AS sourceText,
       s.protocol_delimiter AS protocolDelimiter,
       s.translated_text AS translatedText, s.final_text AS finalText, s.start_pos AS start,
-      s.end_pos AS end, s.risk_level AS riskLevel, s.review_status AS reviewStatus,
+      s.end_pos AS end, s.risk_level AS riskLevel, s.review_status AS reviewStatus, s.edit_revision AS editRevision,
       s.included, s.qa_flags AS qaFlags, s.sort_order AS sortOrder, s.updated_at AS updatedAt,
       (
         SELECT CASE WHEN ji.status = 'failed' THEN ji.last_error ELSE NULL END
@@ -1907,26 +1744,9 @@ app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/review-bul
   if (action !== 'copy-machine' && action !== 'clear-manual') {
     return reply.code(400).send({ error: '批量审核操作无效。' });
   }
-  for (const segmentId of ids) {
-    await translationJobs.cancelActiveJobItemsForManualReview(segmentId, '批量审核操作');
-  }
-  const timestamp = now();
-  const copyMachine = db.prepare(`
-    UPDATE segments
-    SET final_text = translated_text,
-        review_status = CASE WHEN translated_text IS NULL OR TRIM(translated_text) = '' THEN review_status ELSE 'pending' END,
-        qa_flags = CASE WHEN translated_text IS NULL OR TRIM(translated_text) = '' THEN qa_flags ELSE json_insert(CASE WHEN json_valid(qa_flags) THEN qa_flags ELSE '[]' END, '$[#]', '已批量载入机器译文，待人工确认') END,
-        updated_at = ?
-    WHERE id = ? AND project_id = ?
-  `);
-  const clearManual = db.prepare("UPDATE segments SET final_text = NULL, review_status = CASE WHEN translated_text IS NULL OR TRIM(translated_text) = '' THEN 'untranslated' ELSE 'pending' END, updated_at = ? WHERE id = ? AND project_id = ?");
-  await db.transaction(async () => {
-    for (const idValue of ids) {
-      if (action === 'copy-machine') await copyMachine.run(timestamp, idValue, request.params.projectId);
-      else await clearManual.run(timestamp, idValue, request.params.projectId);
-    }
-  });
-  return { ok: true, updated: ids.length, action };
+  const updated = await changeManualDrafts(db, request.params.projectId, ids, action, body.expectedRevisions, now(),
+    translationJobs.cancelActiveJobItemsForManualReview);
+  return { ok: true, updated, action };
 });
 
 app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/approve-safe', async (request, reply) => {
@@ -1936,6 +1756,7 @@ app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/approve-sa
     true,
     body.confirmLanguageIssues === true,
     body.confirmProtectionIssues === true,
+    body.expectedRevisions,
   );
   if (result.languageConfirmationRequired?.length) {
     return reply.code(409).send({
@@ -1963,6 +1784,7 @@ app.post<{ Params: { projectId: string } }>('/api/projects/:projectId/approve-al
     false,
     body.confirmLanguageIssues === true,
     body.confirmProtectionIssues === true,
+    body.expectedRevisions,
   );
   if (result.languageConfirmationRequired?.length) {
     return reply.code(409).send({
@@ -2191,17 +2013,17 @@ export async function startWorkbenchServer(options: { host?: string; port?: numb
     return {
       address: serverAddress,
       host: options.host || workbenchConfig.host,
-      port: options.port || workbenchConfig.port,
+      port: Number(new URL(serverAddress).port),
     };
   }
   const host = options.host || workbenchConfig.host;
-  const port = options.port || workbenchConfig.port;
+  const port = options.port ?? workbenchConfig.port;
   serverAddress = await app.listen({ host, port });
   // Reattach persisted jobs after the process has restarted. Without this,
   // queued/running rows remain visible forever even though their items may
   // already be complete.
   await recoverInterruptedJobs();
-  return { address: serverAddress, host, port };
+  return { address: serverAddress, host, port: Number(new URL(serverAddress).port) };
 }
 
 export async function stopWorkbenchServer(): Promise<void> {
@@ -2239,7 +2061,7 @@ async function protocolSourceByProject(projectId: string): Promise<{
     : null;
   const sourceBlob = row.sourceBlob || (row.sourceStoragePath ? await readStoredFile(row.sourceStoragePath) : null);
   if (!module && row.sourceFormat === 'charx' && sourceBlob) {
-    module = parseCharx(sourceBlob).module;
+    module = (await parseProjectCharx(sourceBlob)).module;
   }
   return { card, module };
 }
@@ -2293,6 +2115,7 @@ async function projectResourceBytes(
   if (sourceFormat !== 'risum') {
     const source = sourceBlob || (await projectStoragePathForRead(projectId));
     if (!source) throw new Error('当前项目没有保存原始资源。');
+    if(sourceFormat==='charx') return await runCharx('read',source,resourcePath);
     return readResourceBytes(sourceFormat, source, resourcePath);
   }
   const match = resourcePath.match(/^module-assets\/(\d+)\.bin$/u);
@@ -2369,7 +2192,7 @@ async function projectSegments(
       s.start_pos AS start,
       s.end_pos AS end,
       s.risk_level AS riskLevel,
-      s.review_status AS reviewStatus,
+      s.review_status AS reviewStatus, s.edit_revision AS editRevision,
       s.included,
       s.qa_flags AS qaFlags,
       s.sort_order AS sortOrder,
@@ -2431,6 +2254,10 @@ function scanSummaryFromSegments(segments: Array<Record<string, unknown>>) {
 function sendWorkflowError(reply: FastifyReply, error: unknown) {
   if (error instanceof ProjectWorkflowError) {
     return reply.code(error.statusCode).send({ error: error.message, ...error.payload });
+  }
+  const issue = error as Error & { statusCode?: number; code?: string };
+  if (issue instanceof Error && issue.statusCode && issue.statusCode >= 400 && issue.statusCode < 500) {
+    return reply.code(issue.statusCode).send({ error: issue.message, ...(issue.code ? { code: issue.code } : {}) });
   }
   throw error;
 }

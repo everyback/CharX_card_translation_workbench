@@ -109,14 +109,17 @@ export function useReviewActions({
   async function updateSegment(
     segmentId: string,
     changes: Partial<Pick<Segment, 'finalText' | 'reviewStatus' | 'included'>>,
+    baseRevision?: number,
   ) {
     const expectedProjectId = selectedProjectId;
+    let saved:Segment | undefined;
     await runAction('segment-update', async () => {
       const confirmations = { language: false, protection: false };
+      let expectedRevision = baseRevision ?? project?.segments.find(s=>s.id===segmentId)?.editRevision;
       const update = () => api<Segment>(`/api/segments/${segmentId}`, {
         method: 'PATCH',
         ...jsonBody({
-          ...changes,
+          ...changes, expectedRevision,
           ...(confirmations.language ? { confirmLanguageIssue: true } : {}),
           ...(confirmations.protection ? { confirmProtectionIssue: true } : {}),
         }),
@@ -127,6 +130,21 @@ export function useReviewActions({
         try {
           updated = await update();
         } catch (updateError) {
+          if (updateError instanceof ApiError && updateError.payload.code === 'EDIT_CONFLICT'
+            && typeof updateError.payload.revision === 'number') {
+            const overwrite = await showUiConfirm({
+              title:'段落已在别处更新',
+              message:`最新译文\n${updateError.payload.text || '（空）'}\n\n本地修改\n${changes.finalText ?? '（空）'}\n\n继续将用本地修改覆盖最新版本。取消会保留本地输入。`,
+              confirmLabel:'使用本地修改',tone:'warning',
+            });
+            if (!overwrite) {
+              if(expectedProjectId) await refreshProject(expectedProjectId);
+              return;
+            }
+            expectedRevision = updateError.payload.revision;
+            confirmations.language = confirmations.protection = false;
+            continue;
+          }
           if (updateError instanceof ApiError && typeof updateError.payload.qaFlag === 'string') {
             const qaFlag = updateError.payload.qaFlag;
             setProject((current) => current?.id === selectedProjectId ? {
@@ -165,6 +183,7 @@ export function useReviewActions({
           throw updateError;
         }
       }
+      saved = updated;
       if (confirmedLabels.length) onNotice(`已确认${confirmedLabels.join('和')}，并通过审核。`);
       setProject((current) => current?.id === selectedProjectId ? {
         ...current,
@@ -174,6 +193,7 @@ export function useReviewActions({
         await Promise.all([refreshProject(expectedProjectId), refreshProjects()]);
       }
     });
+    return saved;
   }
 
   async function approveSafe() {
@@ -183,6 +203,7 @@ export function useReviewActions({
       const approve = () => api<{ approved: number; skipped: number }>(`/api/projects/${project.id}/approve-safe`, {
         method: 'POST',
         ...jsonBody({
+          expectedRevisions: Object.fromEntries(project.segments.filter(s=>s.reviewStatus==='pending').map(s=>[s.id,s.editRevision])),
           ...(confirmations.language ? { confirmLanguageIssues: true } : {}),
           ...(confirmations.protection ? { confirmProtectionIssues: true } : {}),
         }),
@@ -244,6 +265,7 @@ export function useReviewActions({
       const approve = () => api<{ approved: number; skipped: number }>(`/api/projects/${project.id}/approve-all`, {
         method: 'POST',
         ...jsonBody({
+          expectedRevisions: Object.fromEntries(project.segments.filter(s=>s.reviewStatus==='pending').map(s=>[s.id,s.editRevision])),
           ...(confirmations.language ? { confirmLanguageIssues: true } : {}),
           ...(confirmations.protection ? { confirmProtectionIssues: true } : {}),
         }),
@@ -288,7 +310,7 @@ export function useReviewActions({
     let changed = false;
     await runAction('review-bulk', async () => {
       await api(`/api/projects/${project.id}/review-bulk`, {
-        method: 'POST', ...jsonBody({ action, segmentIds }),
+        method: 'POST', ...jsonBody({ action, segmentIds, expectedRevisions: Object.fromEntries(project.segments.map(s=>[s.id,s.editRevision])) }),
       });
       changed = true;
       onNotice(action === 'copy-machine' ? `已载入 ${segmentIds.length} 条机器译文，等待审核。` : `已清除 ${segmentIds.length} 条人工定稿。`);

@@ -1,0 +1,35 @@
+.manual-history {
+  width: min(680px, 92vw);
+  max-height: 82vh;
+  padding: 20px;
+  border: 1px solid #cfd6d3;
+  border-radius: 10px;
+  color: #242c2a;
+  overflow-wrap: anywhere;
+}
+.manual-history::backdrop {
+  background: rgb(18 34 32 / 35%);
+}
+.manual-history header,
+.manual-history footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+.manual-history article {
+  border-top: 1px solid #d7e2de;
+  padding-top: 12px;
+}
+.manual-history pre {
+  white-space: pre-wrap;
+  font: inherit;
+  line-height: 1.55;
+  background: #f4f6f5;
+  padding: 12px;
+  max-height: 26vh;
+  overflow: auto;
+}
+.workspace-review .review-actions {
+  flex-wrap: wrap;
+}

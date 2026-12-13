@@ -1,3 +1,4 @@
+import { ManualHistory } from '@/features/review/ui/ManualHistory';
 import { Button } from '@/shared/ui/button/Button';
 import { Check, CheckCheck, ChevronDown, ChevronUp, CircleAlert, Copy, FilterX, Link2, LoaderCircle, RefreshCw, Save, Search, ShieldCheck, Trash2, X } from 'lucide-react';
 import { useEffect, useMemo } from 'react';
@@ -7,6 +8,7 @@ import { CATEGORY_LABELS, KIND_LABELS } from '@/entities/segment/model/labels';
 import { STATUS_LABELS } from '@/entities/project/model/status-labels';
 import type { ReviewFocus, Segment } from '@/shared/types';
 import { findRegexRepairExamples } from './lib/review-utils';
+import { ContextPanel } from '@/features/localization/ContextPanel';
 
 export type ReviewStatusFilter = 'all' | 'untranslated' | 'unapproved' | 'failed' | 'approved';
 export type ReviewProblemFilter = 'all' | 'issues' | 'clear';
@@ -44,6 +46,7 @@ export function ReviewPage({
   approving,
   resetting,
   updating,
+  projectId,
 }: {
   segments: Segment[];
   selected: Segment | null;
@@ -77,6 +80,7 @@ export function ReviewPage({
   approving: boolean;
   resetting: boolean;
   updating: boolean;
+  projectId?: string;
 }) {
   const resultSegments = useMemo(() => segments.filter((segment) => (
     segment.reviewStatus !== 'untranslated'
@@ -317,17 +321,20 @@ export function ReviewPage({
             </div>
           )}
           {selected.qaFlags.length > 0 && <div className="qa-banner"><CircleAlert size={16} />{selected.qaFlags.join('、')}</div>}
+          {projectId && <ContextPanel key={`${projectId}-${selected.id}`} projectId={projectId} segmentId={selected.id} sourceText={selected.sourceText} machineText={selected.translatedText || ''} draft={draft} onUse={onDraftChange} />}
           <div className="review-columns">
-            <label><span>原文</span><textarea readOnly value={selected.sourceText} /></label>
-            <label><span>机器译文</span><textarea readOnly value={selected.translatedText ?? ''} /></label>
-            <label><span>人工定稿</span><textarea value={draft} onChange={(event) => onDraftChange(event.target.value)} /></label>
+            <label><span>原文</span><textarea aria-label="原文" readOnly value={selected.sourceText} /></label>
+            <label><span>机器译文</span><textarea aria-label="机器译文" readOnly value={selected.translatedText ?? ''} /></label>
+            <label><span>人工定稿</span><textarea aria-label="人工定稿" value={draft} onChange={(event) => onDraftChange(event.target.value)} /></label>
           </div>
           <div className="review-actions">
+            {projectId && <ManualHistory key={selected.id} segment={selected} draft={draft} disabled={updating || resetting}
+              restore={text=>onUpdate({finalText:text,reviewStatus:'pending'})} />}
             {selected.translationError && selected.reviewStatus !== 'approved' && <Button variant="outline" onClick={() => onDraftChange(selected.sourceText)}><Copy size={16} />载入原文</Button>}
             {selected.translationError && selected.translatedText && selected.reviewStatus !== 'approved' && <Button variant="outline" onClick={() => onDraftChange(selected.translatedText!)}><Copy size={16} />载入失败译文</Button>}
             <Button variant="outline" className="danger-ghost" disabled={resetting} onClick={() => onRetranslate([selected.id])}><RefreshCw size={16} />删除并重译</Button>
             <Button variant="outline" disabled={updating} onClick={() => void onUpdate({ finalText: draft, reviewStatus: 'rejected' })}>{updating ? <LoaderCircle className="spin" size={16} /> : <X size={16} />}退回</Button>
-            <Button variant="outline" disabled={updating} onClick={() => void onUpdate({ finalText: draft, reviewStatus: selected.reviewStatus })}>{updating ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存修改</Button>
+            <Button variant="outline" disabled={updating} onClick={() => void onUpdate({ finalText: draft, reviewStatus: draft.trim() ? 'pending' : 'untranslated' })}>{updating ? <LoaderCircle className="spin" size={16} /> : <Save size={16} />}保存修改</Button>
             <Button variant="default" disabled={updating || !draft.trim()} onClick={() => void onUpdate({ finalText: draft, reviewStatus: 'approved' })}>{updating ? <LoaderCircle className="spin" size={16} /> : <Check size={16} />}通过</Button>
           </div>
         </> : <div className="table-empty">从左侧选择一个段落</div>}

@@ -52,6 +52,24 @@ jobs:
       - name: Prepare desktop build
         run: npm run desktop:prepare
 
+      - name: Audit production dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Install browser for workflow verification
+        run: npx playwright install chromium
+
+      - name: Verify browser workflow and downloaded artifacts
+        run: npm run test:e2e
+
+      - name: Upload browser failure evidence
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: desktop-browser-failure-evidence
+          path: |
+            playwright-report/
+            test-results/
+
       - name: Build portable package
         run: npx electron-builder --win portable --publish never
 

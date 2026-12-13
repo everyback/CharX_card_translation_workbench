@@ -11,6 +11,8 @@ import {
   synchronizeRisuModuleLorebook,
   writeCardCharx,
 } from '../server/domain/card/charx.js';
+import { randomBytes } from 'node:crypto';
+import { indexZip } from '../server/domain/card/zip-entries.js';
 import { createRisuModule, parseRisuModule } from '../server/domain/card/risum.js';
 
 const originalCard = {
@@ -236,4 +238,88 @@ test('CHARX accepts card.json larger than the former 8 MiB limit', () => {
 
   assert.equal(parseCharx(source).card.data.description.length, description.length);
   assert.equal(parseCharx(writeCardCharx(createArchive(), largeCard)).card.data.description.length, description.length);
+});
+
+test('large CHARX worker roundtrip preserves assets and rejects oversized entries before inflation', async () => {
+  const { parseProjectCharx, writeProjectCharx } = await import('../server/application/export/charx-operations.js');
+  const asset = new Uint8Array(8 * 1024 * 1024).fill(57);
+  const source = zipSync({'card.json':strToU8('{"name":"before"}'),'assets/sample.bin':asset},{level:0});
+  const parsed = await parseProjectCharx(source);
+  assert.equal(parsed.assetCount,1);
+  const output = await writeProjectCharx(source,{name:'after'});
+  assert.equal(parseCharx(output).card.name,'after');
+  assert.equal(Buffer.compare(readCharxEntry(output,'assets/sample.bin'),asset),0);
+  const invalid = Buffer.from(source);
+  const central = invalid.lastIndexOf(Buffer.from([80,75,1,2]));
+  invalid.writeUInt32LE(513 * 1024 * 1024, central + 24);
+  assert.throws(()=>parseCharx(invalid),/512 MiB/);
+});
+
+
+test('CHARX patching retains compressed asset records and JPEG carrier bytes', () => {
+  const compressed = new Uint8Array(128 * 1024).fill(33);
+  const source = zipSync({
+    'card.json':strToU8(JSON.stringify(originalCard)),
+    'assets/compressed.bin':compressed,
+    'assets/stored.bin':[avatar,{level:0}],
+  });
+  const names = Object.keys(unzipSync(source));
+  const before = indexZip(source,names)!;
+  const prefix = Buffer.from([255,216,255,217]);
+  const carrier = Buffer.concat([prefix,source]);
+  const output = writeCardCharx(carrier,{name:'Updated'});
+  const after = indexZip(output.subarray(prefix.length),names)!;
+  assert.ok(after);
+  assert.deepEqual(output.subarray(0,prefix.length),prefix);
+  for (const name of names.filter(name=>name!=='card.json')) {
+    assert.deepEqual(after.get(name)!.payload,before.get(name)!.payload);
+    assert.deepEqual(readCharxEntry(output,name),Buffer.from(unzipSync(source)[name]));
+  }
+});
+
+test('CHARX commented ZIP falls back safely and preserves every asset', () => {
+  const source = Buffer.from(createArchive());
+  const end = source.length-22;
+  source.writeUInt16LE(7,end+20);
+  const commented = Buffer.concat([source,Buffer.from('comment')]);
+  const output = writeCardCharx(commented,{name:'Updated'});
+  assert.equal(parseCharx(output).card.name,'Updated');
+  assert.deepEqual(readCharxEntry(output,'assets/icon/images/avatar.png'),Buffer.from(avatar));
+});
+
+test('concurrent CHARX operations preserve hundreds of images, audio and embedded assets', async () => {
+  const {runCharx} = await import('../server/application/export/charx-operations.js');
+  const files:Record<string,Uint8Array> = {'card.json':strToU8(JSON.stringify(originalCard))};
+  const media = randomBytes(32*1024);
+  for (let i=0;i<320;i++) files[`assets/${i}.${i%2?'png':'wav'}`]=media;
+  const module={name:'Module'};
+  files['module.risum']=createRisuModule(module,[media]);
+  const source=zipSync(files,{level:0});
+  const [inspection,output,extracted,parsed] = await Promise.all([
+    runCharx('resources',source,originalCard,module,'synthetic.charx'),
+    runCharx('write',source,{name:'Updated'},module),
+    runCharx('entry',source,'assets/0.wav'),
+    runCharx('parse',source),
+  ]);
+  assert.equal(parsed.assetCount,321);
+  assert.equal(inspection.summary.total,321);
+  assert.equal(parseCharx(output).card.name,'Updated');
+  assert.deepEqual(extracted,media);
+  for(const name of Object.keys(files).filter(name=>name!=='card.json')) {
+    assert.deepEqual(readCharxEntry(output,name),Buffer.from(files[name]));
+  }
+});
+
+test('packing a CHARX validates compressed entries and preserves their encoded bytes', () => {
+  const source = zipSync({
+    'card.json': strToU8(JSON.stringify(originalCard)),
+    'assets/compressed.bin': new Uint8Array(128 * 1024).fill(33),
+  });
+  const carrier = Buffer.concat([Buffer.from([255, 216, 255, 217]), source]);
+  assert.deepEqual(packCharxEntries(carrier), Buffer.from(source));
+  const corrupted = Buffer.from(source);
+  const entry = indexZip(corrupted, Object.keys(unzipSync(source)))!.get('assets/compressed.bin')!;
+  // BTYPE=3 is reserved and must be rejected even when directory metadata is valid.
+  entry.payload[0] = 7;
+  assert.throws(() => packCharxEntries(corrupted));
 });

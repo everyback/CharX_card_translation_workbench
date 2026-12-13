@@ -18,7 +18,7 @@ function isNamespacePath(pathJson: string): boolean {
 
 export function createNamespaceReviewService({ database, createId, clock }: NamespaceReviewServiceDependencies) {
   async function ensureReviewItem(projectId: string): Promise<void> {
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       const project = await database.prepare('SELECT original_module_json AS originalModuleJson FROM projects WHERE id = ?')
         .get(projectId) as { originalModuleJson?: string | null } | undefined;
       if (!project?.originalModuleJson) return;
@@ -99,11 +99,11 @@ export function createNamespaceReviewService({ database, createId, clock }: Name
       ? JSON.stringify(['命名空间人工检查：内部标识符，保留原文'])
       : JSON.stringify(['命名空间人工检查：已人工修改并确认，已同步模块内部引用']);
 
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       if (existing) {
         await database.prepare(`
           UPDATE segments
-          SET path_json = ?, path_label = ?, category = ?, kind = ?, source_text = ?,
+          SET edit_revision = edit_revision + 1, path_json = ?, path_label = ?, category = ?, kind = ?, source_text = ?,
             translated_text = ?, final_text = ?, start_pos = NULL, end_pos = NULL,
             risk_level = ?, review_status = ?, included = 1, qa_flags = ?, updated_at = ?
           WHERE id = ?

@@ -39,6 +39,8 @@ export function risuActionIntegrityIssues(
   for (const pathJson of new Set([...originalStrings.keys(), ...draftStrings.keys()])) {
     const pathLabel = `${label}.${(JSON.parse(pathJson) as Array<string | number>).join('.')}`;
     let source = originalStrings.get(pathJson) ?? '';
+    // Namespace decisions have a separate, mandatory review gate. Account for
+    // its narrowly defined protocol rewrite without exempting other macros.
     if (label === '模块' && typeof original.namespace === 'string' && typeof draft.namespace === 'string'
       && original.namespace && draft.namespace && original.namespace !== draft.namespace) {
       source = source.replace(/(module_?(?:assetlist|enabled)::)([^:}]+)/gu,

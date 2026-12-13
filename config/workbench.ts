@@ -66,7 +66,7 @@ function resolvePatchRoots(): readonly string[] {
 }
 
 try {
-  process.loadEnvFile(path.resolve(process.cwd(), '.env'));
+  if (!process.env.NODE_TEST_CONTEXT) process.loadEnvFile(path.resolve(process.cwd(), '.env'));
 } catch (error) {
   if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
 }

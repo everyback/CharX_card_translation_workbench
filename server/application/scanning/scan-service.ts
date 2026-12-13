@@ -147,7 +147,7 @@ export function createScanService({
     const deleteObsolete = database.prepare('DELETE FROM segments WHERE project_id = ? AND id = ?');
 
     let reusedCount = 0;
-    await database.transaction(async () => {
+    await database.unitOfWork(async () => {
       const newSegmentIds: string[] = [];
       for (const item of plan.retained) {
         const { segment, sortOrder, previousId } = item;

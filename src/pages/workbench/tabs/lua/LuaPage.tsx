@@ -373,11 +373,12 @@ export function LuaPage({
             error: controller.signal.aborted ? undefined : error instanceof Error ? error.message : String(error),
           });
         } finally {
-          if (session !== regexSessionRef.current) return;
-          regexCoverageControllersRef.current.delete(next.pathLabel);
-          regexCoverageInFlightRef.current = Math.max(0, regexCoverageInFlightRef.current - 1);
-          syncRegexCoverageActivity();
-          drainRegexCoverageQueue();
+          if (session === regexSessionRef.current) {
+            regexCoverageControllersRef.current.delete(next.pathLabel);
+            regexCoverageInFlightRef.current = Math.max(0, regexCoverageInFlightRef.current - 1);
+            syncRegexCoverageActivity();
+            drainRegexCoverageQueue();
+          }
         }
       })();
     }

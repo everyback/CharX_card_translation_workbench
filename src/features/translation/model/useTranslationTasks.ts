@@ -171,7 +171,7 @@ export function useTranslationTasks({
     await runAction('retranslate', async () => {
       const job = await api<Job>(`/api/projects/${project.id}/retranslate`, {
         method: 'POST',
-        ...jsonBody({ segmentIds: uniqueIds }),
+        ...jsonBody({ segmentIds: uniqueIds, expectedRevisions: Object.fromEntries(selected.map(s=>[s.id,s.editRevision])) }),
       });
       changed = true;
       if (selectedProjectIdRef.current !== project.id) return;

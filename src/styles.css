@@ -173,7 +173,9 @@ label.remote-target-field, .remote-target-field label { display: grid; gap: 5px;
 .plugin-manager-command > code { min-width: 0; flex: 1; overflow-x: auto; padding: 8px 10px; border: 1px solid #dbe2df; border-radius: 4px; background: #f0f3f1; color: #294039; white-space: nowrap; }
 .plugin-manager-command .icon-button { flex: 0 0 34px; }
 
-.workspace { position: relative; min-width: 0; min-height: 100vh; }
+/* Keep the outer gutter consistent for every page, including viewport-height editors.
+   Border-box includes this space in their height rather than pushing it below the screen. */
+.workspace { position: relative; min-width: 0; min-height: 100vh; padding: 0 12px 12px 0; }
 .block-loading-mask { position: absolute; z-index: 35; inset: 0; display: grid; place-items: center; background: rgb(247 249 248 / 82%); backdrop-filter: blur(1px); }
 .project-loading-mask { top: 87px; }
 .block-loading-status { display: grid; width: min(420px, calc(100% - 40px)); gap: 10px; color: #285f57; }
@@ -483,7 +485,7 @@ select { padding: 0 9px; }
 /* Resource tools fill the space left by the actual header and navigation. */
 .workspace-resources { display: flex; height: 100dvh; min-height: 0; flex-direction: column; overflow: hidden; }
 .workspace-resources > :not(.workspace-tab-pane) { flex-shrink: 0; }
-.workspace-resources > .workspace-tab-pane:not([hidden]) { display: flex; flex: 1; min-height: 0; padding: 0 12px 12px 0; overflow: hidden; }
+.workspace-resources > .workspace-tab-pane:not([hidden]) { display: flex; flex: 1; min-height: 0; overflow: hidden; }
 .resource-workspace { position: relative; display: flex; flex: 1; min-width: 0; min-height: 0; flex-direction: column; }
 .resource-summary, .resource-toolbar { flex-shrink: 0; }
 .resource-summary { display: grid; grid-template-columns: repeat(3, minmax(120px, 1fr)) auto; align-items: stretch; border-bottom: 1px solid #dfe4e2; background: #fff; }

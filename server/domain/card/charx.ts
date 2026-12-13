@@ -1,3 +1,4 @@
+import { entryBytes,indexZip,patchZip } from './zip-entries.js';
 import { strFromU8, strToU8, unzipSync, zipSync, type Unzipped, type Zippable } from 'fflate';
 import { parseRisuModule, writeRisuModule } from './risum.js';
 
@@ -37,30 +38,31 @@ export interface CharxCover {
 }
 
 interface CharxArchive {
+  sizes: Map<string, number>;
   files: Unzipped;
   prefix: Uint8Array;
 }
 
 export function parseCharx(source: Uint8Array): ParsedCharx {
-  const archive = readCharxArchive(source);
+  const archive = readCharxArchive(source, metadataEntry);
   const cardBytes = archive.files['card.json'];
   return {
     card: parseCardJson(cardBytes),
     module: archive.files['module.risum'] ? parseRisuModule(archive.files['module.risum']).module : null,
-    assetCount: Object.keys(archive.files).filter((name) => name !== 'card.json' && !name.endsWith('/')).length,
+    assetCount: [...archive.sizes.keys()].filter((name) => name !== 'card.json' && !name.endsWith('/')).length,
     hybrid: archive.prefix.length > 0,
   };
 }
 
 export function inspectCharx(source: Uint8Array): CharxInspection {
-  const archive = readCharxArchive(source);
+  const archive = readCharxArchive(source, metadataEntry);
   const card = parseCardJson(archive.files['card.json']);
   const parsedModule = archive.files['module.risum'] ? parseRisuModule(archive.files['module.risum']) : null;
-  const entries = Object.entries(archive.files)
+  const entries = [...archive.sizes]
     .filter(([name]) => !name.endsWith('/'))
-    .map(([entryPath, data]) => ({
+    .map(([entryPath, size]) => ({
       path: entryPath,
-      size: data.length,
+      size,
       category: entryCategory(entryPath),
     }))
     .sort((left, right) => categoryOrder(left.category) - categoryOrder(right.category)
@@ -83,7 +85,7 @@ export function inspectCharx(source: Uint8Array): CharxInspection {
 }
 
 export function readCharxEntry(source: Uint8Array, entryPath: string): Buffer {
-  const archive = readCharxArchive(source);
+  const archive = readCharxArchive(source, name => name === entryPath);
   const data = archive.files[entryPath];
   if (!data || entryPath.endsWith('/')) throw new Error(`CHARX 中不存在文件：${entryPath}`);
   return Buffer.from(data);
@@ -94,16 +96,21 @@ export function readCharxEntry(source: Uint8Array, entryPath: string): Buffer {
  * Resource inspection and other read-only consumers should use this instead
  * of calling fflate directly so carrier handling stays consistent.
  */
-export function readCharxEntries(source: Uint8Array): Record<string, Uint8Array> {
-  return readCharxArchive(source).files;
+export function readCharxEntries(source: Uint8Array, include?: (name: string) => boolean): Record<string, Uint8Array> {
+  return readCharxArchive(source, include).files;
+}
+
+export function readCharxCarrier(source: Uint8Array): Uint8Array {
+  return splitCarrier(source).prefix;
 }
 
 export function findCharxCover(source: Uint8Array): CharxCover | null {
-  const archive = readCharxArchive(source);
-  const card = parseCardJson(archive.files['card.json']);
-  const imagePaths = Object.keys(archive.files)
-    .filter((entryPath) => !entryPath.endsWith('/') && Boolean(imageMimeType(entryPath, archive.files[entryPath])))
-    .sort((left, right) => left.localeCompare(right, 'zh-CN'));
+  const card=parseCardJson(readCharxEntry(source,'card.json'));
+  const imagePaths: string[]=[];
+  visitCharxEntries(source,name=>!metadataEntry(name)&&!name.endsWith('/'),(name,bytes)=>{
+    if(imageMimeType(name,bytes)) imagePaths.push(name);
+  });
+  imagePaths.sort((left,right)=>left.localeCompare(right,'zh-CN'));
   if (!imagePaths.length) return null;
 
   const declared = [valueAtPath(card, ['data', 'avatar']), valueAtPath(card, ['avatar'])]
@@ -117,18 +124,46 @@ export function findCharxCover(source: Uint8Array): CharxCover | null {
     .sort((left, right) => right.score - left.score || left.entryPath.localeCompare(right.entryPath, 'zh-CN'))[0]?.entryPath;
   const path = declaredPath || preferredPath;
   if (!path) return null;
-  const bytes = Buffer.from(archive.files[path]);
+  const bytes = readCharxEntry(source,path);
   return { path, bytes, mimeType: imageMimeType(path, bytes) };
 }
 
+export function visitCharxEntries(source: Uint8Array, include: (name:string)=>boolean, visit: (name:string, bytes:Uint8Array)=>void) {
+  const {sizes}=readCharxArchive(source,()=>false);
+  const indexed=indexZip(splitCarrier(source).zipData,sizes.keys());
+  if (indexed) {
+    for(const [name, entry] of indexed) if (include(name)) visit(name,entryBytes(entry));
+    return;
+  }
+  // Bound the fallback's resident uncompressed bytes for ZIP64 and streaming writers.
+  let size=0;
+  const batch=new Set<string>();
+  const flush=()=>{
+    const files=readCharxEntries(source,name=>batch.has(name));
+    for(const name of batch) visit(name,files[name]);
+    size=0;
+    batch.clear();
+  };
+  for (const [name,bytes] of sizes) {
+    if (!include(name)) continue;
+    if(batch.size && size+bytes>8*1024*1024) flush();
+    size+=bytes;
+    batch.add(name);
+  }
+  if(batch.size) flush();
+}
+
 export function writeCharxEntries(source: Uint8Array, updates: Record<string, Uint8Array>): Buffer {
+  const {prefix,sizes}=readCharxArchive(source,()=>false);
+  const entries=indexZip(source.subarray(prefix.length),sizes.keys());
+  if(entries) return patchZip(prefix,entries,updates);
   const archive = readCharxArchive(source);
   const files: Zippable = {};
   for (const [name, data] of Object.entries(archive.files)) {
     files[name] = [updates[name] ?? data, { level: name === 'card.json' ? 6 : 0 }];
   }
   const zipped = zipSync(files);
-  if (!archive.prefix.length) return Buffer.from(zipped);
+  if (!archive.prefix.length) return Buffer.from(zipped.buffer,zipped.byteOffset,zipped.length);
   const output = Buffer.allocUnsafe(archive.prefix.length + zipped.length);
   output.set(archive.prefix, 0);
   output.set(zipped, archive.prefix.length);
@@ -136,10 +171,9 @@ export function writeCharxEntries(source: Uint8Array, updates: Record<string, Ui
 }
 
 export function packCharxEntries(source: Uint8Array): Buffer {
-  const archive = readCharxArchive(source);
-  const files: Zippable = {};
-  for (const [name, data] of Object.entries(archive.files)) files[name] = [data, { level: 0 }];
-  return Buffer.from(zipSync(files));
+  // Validate compressed contents one entry at a time before copying the ZIP.
+  visitCharxEntries(source, () => true, () => {});
+  return Buffer.from(splitCarrier(source).zipData);
 }
 
 export function writeCardCharx(
@@ -147,22 +181,13 @@ export function writeCardCharx(
   card: Record<string, unknown>,
   module?: Record<string, unknown> | null,
 ): Buffer {
-  const archive = readCharxArchive(source);
-  const cardJson = strToU8(JSON.stringify(card, null, 2));
-  if (module && !archive.files['module.risum']) throw new Error('CHARX 根目录缺少 module.risum，无法写入模块译文。');
-  const files: Zippable = {};
-  for (const [name, data] of Object.entries(archive.files)) {
-    if (name === 'card.json') files[name] = [cardJson, { level: 6 }];
-    else if (name === 'module.risum' && module) files[name] = [writeRisuModule(data, module), { level: 0 }];
-    else files[name] = [data, { level: 0 }];
+  const updates:Record<string,Uint8Array>={'card.json':strToU8(JSON.stringify(card,null,2))};
+  if(module) {
+    const files=readCharxEntries(source,name=>name==='module.risum');
+    if(!files['module.risum']) throw new Error('CHARX 根目录缺少 module.risum，无法写入模块译文。');
+    updates['module.risum']=writeRisuModule(files['module.risum'],module);
   }
-  const zipped = zipSync(files);
-  if (!archive.prefix.length) return Buffer.from(zipped);
-
-  const output = Buffer.allocUnsafe(archive.prefix.length + zipped.length);
-  output.set(archive.prefix, 0);
-  output.set(zipped, archive.prefix.length);
-  return output;
+  return writeCharxEntries(source,updates);
 }
 
 export function synchronizeRisuModuleLorebook(
@@ -191,17 +216,34 @@ export function isRisuModuleLorebookMirrorPath(
     && entryIndex < entries!.length;
 }
 
-function readCharxArchive(source: Uint8Array): CharxArchive {
+export function charxExpandedSize(source:Uint8Array) {
+  const {sizes}=readCharxArchive(source,()=>false);
+  let total=0;
+  for(const size of sizes.values()) total+=size;
+  return total;
+}
+
+function metadataEntry(name: string) {
+  return name === 'card.json' || name === 'module.risum';
+}
+
+function readCharxArchive(source: Uint8Array, include: (name: string) => boolean = () => true): CharxArchive {
   const { prefix, zipData } = splitCarrier(source);
-  const names = new Set<string>();
+  const sizes = new Map<string, number>();
+  let expandedBytes = 0;
   let files: Unzipped;
   try {
     files = unzipSync(zipData, {
       filter(entry) {
         if (!isSafeEntryName(entry.name)) throw new Error(`CHARX 包含不安全路径：${entry.name}`);
-        if (names.has(entry.name)) throw new Error(`CHARX 包含重复路径：${entry.name}`);
-        names.add(entry.name);
-        return true;
+        if (sizes.has(entry.name)) throw new Error(`CHARX 包含重复路径：${entry.name}`);
+        const bytes = entry.originalSize;
+        if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > 512 * 1024 * 1024)
+          throw new Error('CHARX 单个文件展开后超过 512 MiB 或大小无效。');
+        expandedBytes += bytes;
+        if (expandedBytes > 1024 * 1024 * 1024) throw new Error('CHARX 展开后总大小超过 1 GiB。');
+        sizes.set(entry.name, bytes);
+        return include(entry.name);
       },
     });
   } catch (error) {
@@ -209,8 +251,8 @@ function readCharxArchive(source: Uint8Array): CharxArchive {
     throw new Error(`CHARX 压缩包无法读取：${error instanceof Error ? error.message : String(error)}`);
   }
 
-  if (!Object.hasOwn(files, 'card.json')) throw new Error('CHARX 根目录缺少 card.json。');
-  return { files, prefix };
+  if (!sizes.has('card.json')) throw new Error('CHARX 根目录缺少 card.json。');
+  return { files, prefix, sizes };
 }
 
 function splitCarrier(source: Uint8Array): { prefix: Uint8Array; zipData: Uint8Array } {

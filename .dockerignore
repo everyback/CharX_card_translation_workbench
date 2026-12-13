@@ -52,3 +52,6 @@ scripts/*goblin*
 docker/
 docs/
 AGENTS.md
+.tmp-*/
+test-results/
+playwright-report/

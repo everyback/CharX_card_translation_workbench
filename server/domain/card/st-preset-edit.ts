@@ -18,6 +18,7 @@
  */
 import { analyzeStPreset, convertStPreset, presetControlNamespace, readStPresetPrompts, type StPresetAnalysis, type StPresetConversionReport } from './st-preset-convert.js';
 import { analyzePresetCapabilities, type PresetCapabilityReport } from './preset-capability.js';
+import { presetRequestPreview, type PresetRequestPreviewItem } from './preset-request-preview.js';
 
 export type PresetEditPath = Array<string | number>;
 
@@ -63,6 +64,7 @@ export interface PresetPromptView {
 }
 
 export interface PresetProjectView {
+  requestPreview: PresetRequestPreviewItem[];
   analysis: StPresetAnalysis;
   report: StPresetConversionReport;
   /** Capability ownership per regex rule, plus preset-level flags. */
@@ -272,6 +274,7 @@ export function buildPresetProjectView(
     analysis,
     report,
     capabilities,
+    requestPreview: presetRequestPreview(converted),
     blockIndex,
     effectiveBlockIndex,
     prompts,

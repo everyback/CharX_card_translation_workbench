@@ -44,6 +44,7 @@ async function createNamespaceDatabase(): Promise<{ database: AsyncDatabase; dir
       updated_at TEXT NOT NULL
     );
     CREATE TABLE segments (
+      edit_revision INTEGER NOT NULL DEFAULT 0,
       in_scope INTEGER NOT NULL DEFAULT 1,
       id TEXT PRIMARY KEY,
       project_id TEXT NOT NULL,

@@ -95,6 +95,7 @@ export interface PresetCapabilityReport {
 }
 
 export interface PresetProjectView {
+  requestPreview?: Array<{ index: number; type: string; role: string; text: string; toggleKey: string | null; unresolved: string[] }>;
   analysis: PresetAnalysis;
   report: PresetConversionReport;
   capabilities: PresetCapabilityReport;

@@ -1,5 +1,6 @@
 import { AlertTriangle, CheckCircle2, FileWarning, Plug, Regex, ToggleLeft } from 'lucide-react';
 import type { CapabilityOwner, PresetProjectView } from '@/features/preset/model/types';
+import { PresetRequestPanel } from '@/features/localization/PresetRequestPanel';
 
 interface PresetConversionPanelProps {
   view: PresetProjectView;
@@ -47,6 +48,7 @@ export function PresetConversionPanel({ view, busy, onSelectBlock }: PresetConve
         <div className={report.dropped.length ? 'warn' : ''}><FileWarning size={15} /><strong>{report.dropped.length}</strong><span>条无法映射</span></div>
         <div className={report.regexSkipped.length ? 'warn' : ''}><Regex size={15} /><strong>{report.regexSkipped.length}</strong><span>条正则跳过</span></div>
       </div>
+      {view.requestPreview && <PresetRequestPanel items={view.requestPreview} />}
 
       {capabilities.notices.length > 0 && (
         <div className={`preset-note${capabilities.summary.requiresPlugin ? ' warn' : ''}`} role="status">

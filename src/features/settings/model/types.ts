@@ -1,4 +1,5 @@
 export interface Settings {
+  activeProfileId?: string;
   apiBaseUrl: string;
   apiKeyConfigured: boolean;
   model: string;

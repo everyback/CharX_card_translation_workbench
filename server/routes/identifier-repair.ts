@@ -1,5 +1,5 @@
 import type { FastifyInstance } from 'fastify';
-import { previewIdentifierRepair, exportIdentifierRepair } from '../application/export/identifier-repair-service.js';
+import { runCharx } from '../application/export/charx-operations.js';
 
 /** Isolated file tool: no project writes, external paths, or model calls. */
 export function registerIdentifierRepairRoutes(app: FastifyInstance, uploadBytes: number) {
@@ -19,11 +19,11 @@ export function registerIdentifierRepairRoutes(app: FastifyInstance, uploadBytes
       }
       const original = files.get('original'), translated = files.get('translated');
       if (!original || !translated) throw new Error('需要正确原件和待修复译卡，无法只凭译卡猜测标识符。');
-      if (request.params.action === 'preview') return previewIdentifierRepair(original, translated);
+      if (request.params.action === 'preview') return await runCharx('preview',original,translated);
       const a = approval as { planId?: unknown; approvedIds?: unknown } | undefined;
       if (!a || typeof a.planId !== 'string' || !Array.isArray(a.approvedIds)
         || a.approvedIds.some(id => typeof id !== 'string')) throw new Error('请先审核修复清单。');
-      const result = exportIdentifierRepair(original, translated, { planId: a.planId, approvedIds: a.approvedIds as string[] });
+      const result = await runCharx('repair',original,translated, { planId: a.planId, approvedIds: a.approvedIds as string[] });
       return reply.type('application/zip')
         .header('Content-Disposition', 'attachment; filename="reviewed-identifier-repair.charx"')
         .header('X-Repair-Count', result.repairedCount)

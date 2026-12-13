@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 import { db } from '../db.js';
 import { PROJECT_TITLE_COLUMNS, PROJECT_VERSION_COLUMNS } from '../repositories/project-queries.js';
 import { readWorkflowProgress } from '../repositories/workflow-progress.js';
-import { listAvailableModels, publicSettings, updateSettings } from '../scheduler.js';
+import { listAvailableModels, publicSettings, updateSettings, providerProfiles } from '../scheduler.js';
 
 let dashboardCache: { expiresAt: number; value: {
   projects: number;
@@ -30,11 +30,21 @@ export function registerSystemRoutes(app: FastifyInstance): void {
     return value;
   });
 
-  app.get('/api/settings', async () => publicSettings());
+  app.register(async scope => {
+    scope.setErrorHandler((error,_request,reply)=>{
+      const e=error as Error & {statusCode?:number}; const status=e.statusCode && e.statusCode>=400 && e.statusCode<500 ? e.statusCode : 500;
+      return reply.code(status).send({error:status===500?'接口配置保存失败，请重试。':e.message});
+    });
+  scope.get('/api/provider-profiles', async () => providerProfiles.list());
+  scope.post('/api/provider-profiles', async request => providerProfiles.mutate('save', asRecord(request.body)));
+  scope.post<{ Params: { id: string } }>('/api/provider-profiles/:id/select', async request => providerProfiles.mutate('select', { id: request.params.id }));
+  scope.delete<{ Params: { id: string } }>('/api/provider-profiles/:id', async request => providerProfiles.mutate('delete', { id: request.params.id }));
+  scope.get('/api/settings', async () => publicSettings());
 
-  app.get('/api/models', async () => listAvailableModels());
+  scope.get('/api/models', async () => listAvailableModels());
 
-  app.put('/api/settings', async (request) => updateSettings(asRecord(request.body)));
+  scope.put('/api/settings', async (request) => updateSettings(asRecord(request.body)));
+  });
 
   app.get<{ Querystring: { fresh?: string } }>('/api/projects', async (request) => {
     const currentTime = Date.now();

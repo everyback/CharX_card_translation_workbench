@@ -1,3 +1,4 @@
+import { BatchPanel } from '@/features/localization/BatchPanel';
 import { Button } from '@/shared/ui/button/Button';
 import { useMemo, useState } from 'react';
 import { ArrowDownWideNarrow, ArrowRight, CheckCheck, FileArchive, FileJson, FileUp, FolderOpen, Layers3, Search, Settings2, ShieldCheck } from 'lucide-react';
@@ -38,6 +39,7 @@ export function ProjectLibrary({ projects: allVersions, settings, busy, onOpenPr
         <span><Icon size={17} />{label}</span><strong>{projects.filter(project => matchesLibraryFilter(project, id)).length}</strong>
       </button>)}
     </div>
+    <BatchPanel projects={projects} settings={settings} />
     <div className="library-toolbar">
       <label className="library-search"><Search size={17} /><input aria-label="搜索项目" placeholder="搜索原名或译名…" type="search" value={query} onChange={event => setQuery(event.target.value)} /></label>
       <select aria-label="文件格式" value={format} onChange={event => setFormat(event.target.value)}><option value="all">所有格式</option>{formats.map(value => <option key={value} value={value}>{value === 'st-preset' ? 'ST 预设' : value.toUpperCase()}</option>)}</select>

@@ -9,9 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 
 test('workflow invariants through isolated HTTP and mock-model requests', async t => {
   const directory = await mkdtemp(path.join(os.tmpdir(), 'ctw-invariants-'));
-  const previousCwd = process.cwd();
   const savedEnv = { ...process.env };
-  process.chdir(directory);
   process.env.WORKBENCH_EMBEDDED = '1';
   process.env.WORKBENCH_DATA_DIR = directory;
   process.env.WORKBENCH_DB_PATH = path.join(directory, 'fixture.sqlite');
@@ -31,14 +29,10 @@ test('workflow invariants through isolated HTTP and mock-model requests', async 
   });
   await new Promise<void>(resolve => mock.listen(0, '127.0.0.1', resolve));
   const mockPort = (mock.address() as { port: number }).port;
-  const probe = createServer();
-  await new Promise<void>(resolve => probe.listen(0, '127.0.0.1', resolve));
-  const port = (probe.address() as { port: number }).port;
-  await new Promise<void>((resolve, reject) => probe.close(error => error ? reject(error) : resolve()));
   const { startWorkbenchServer, stopWorkbenchServer } = await import('../server/routes/api.js');
   const { db } = await import('../server/db.js');
   try {
-    const { address } = await startWorkbenchServer({ host: '127.0.0.1', port });
+    const { address } = await startWorkbenchServer({ host: '127.0.0.1', port: 0 });
     const request = (url: string, method = 'GET', body?: unknown) => fetch(address + url, {
       method, headers: { 'content-type': 'application/json' }, body: body === undefined ? undefined : JSON.stringify(body),
     });
@@ -253,14 +247,9 @@ test('workflow invariants through isolated HTTP and mock-model requests', async 
     releaseFirst();
     await stopWorkbenchServer();
     mock.closeAllConnections(); await new Promise<void>(resolve => mock.close(() => resolve()));
-    process.chdir(previousCwd);
     for (const key of ['WORKBENCH_EMBEDDED', 'WORKBENCH_DATA_DIR', 'WORKBENCH_DB_PATH']) {
       if (savedEnv[key] === undefined) delete process.env[key]; else process.env[key] = savedEnv[key];
     }
-    await rm(directory, { recursive: true, force: true, maxRetries: 3 }).catch(error => {
-      // On Windows the TS compiler child can retain its startup cwd until exit.
-      if (error.code !== 'EBUSY') throw error;
-      t.diagnostic('Temporary fixture directory retained until the compiler process exits.');
-    });
+    await rm(directory, { recursive: true, force: true, maxRetries: 5, retryDelay: 150 });
   }
 });
