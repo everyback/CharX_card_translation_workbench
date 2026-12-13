@@ -146,13 +146,13 @@ jobs:
 
     steps:
       - name: Download portable artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v7
         with:
           name: cardloom-translate-portable-${{ github.run_id }}
           path: release-assets
 
       - name: Download installer artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v7
         with:
           name: cardloom-translate-installer-${{ github.run_id }}
           path: release-assets
@@ -173,13 +173,13 @@ jobs:
 
     steps:
       - name: Download portable artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v7
         with:
           name: cardloom-translate-portable-${{ github.run_id }}
           path: release-assets
 
       - name: Download installer artifact
-        uses: actions/download-artifact@v6
+        uses: actions/download-artifact@v7
         with:
           name: cardloom-translate-installer-${{ github.run_id }}
           path: release-assets
